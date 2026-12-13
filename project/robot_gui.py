@@ -16,16 +16,21 @@ import statistics
 import sys
 import threading
 import time
+import urllib.request
 from collections import deque
 from pathlib import Path
 
 import cv2
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -42,6 +47,10 @@ from PySide6.QtWidgets import (
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "robot_config.json"
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
+)
 MOTOR_IDS = (1, 2, 3, 4)
 SOFT_LIMIT_DEG = 30.0
 PROFILE_VELOCITY = 10
@@ -56,6 +65,7 @@ CALIBRATION_POSE_TOLERANCE_DEG = 3.0
 DEFAULT_CONFIG = {
     "version": 1,
     "camera_source": "http://10.251.0.193:81/stream",
+    "model_path": str(APP_DIR / "face_landmarker.task"),
     "serial_port": "COM4" if os.name == "nt" else "/dev/ttyUSB0",
     "baud": 1_000_000,
     "manual_step_deg": 2.0,
@@ -132,16 +142,36 @@ class FaceSamples:
 
 
 class CameraWorker(QThread):
-    """Show the largest detected face and publish its centre error."""
+    """Run the three-landmark MediaPipe pipeline from camera_only_codeV3.1."""
 
     frame_ready = Signal(QImage)
     status_changed = Signal(str)
     face_metrics = Signal(str)
 
-    def __init__(self, source: str, face_samples: FaceSamples):
+    def __init__(self, source: str, model_path: str, face_samples: FaceSamples):
         super().__init__()
         self.source = source.strip()
+        self.model_path = Path(model_path).expanduser()
         self.face_samples = face_samples
+
+    def _ensure_model(self) -> None:
+        if self.model_path.is_file():
+            return
+        self.model_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.model_path.with_suffix(self.model_path.suffix + ".download")
+        self.status_changed.emit("A descarregar o modelo MediaPipe…")
+        try:
+            request = urllib.request.Request(
+                MODEL_URL, headers={"User-Agent": "robot-face-tracker/1.0"}
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                temporary.write_bytes(response.read())
+            if temporary.stat().st_size < 1_000_000:
+                raise IOError("o ficheiro do modelo descarregado parece incompleto")
+            os.replace(temporary, self.model_path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
 
     @staticmethod
     def _camera_source(source: str):
@@ -156,13 +186,15 @@ class CameraWorker(QThread):
         try:
             if not self.source:
                 raise ValueError("Indique o índice da câmara (p. ex. 0) ou o URL do stream.")
-            cascade_path = (
-                Path(cv2.data.haarcascades)
-                / "haarcascade_frontalface_default.xml"
+            self._ensure_model()
+
+            base_options = python.BaseOptions(model_asset_path=str(self.model_path))
+            options = vision.FaceLandmarkerOptions(
+                base_options=base_options,
+                num_faces=1,
+                min_face_detection_confidence=0.5,
             )
-            detector = cv2.CascadeClassifier(str(cascade_path))
-            if detector.empty():
-                raise IOError(f"Não foi possível carregar o detetor facial: {cascade_path}")
+            detector = vision.FaceLandmarker.create_from_options(options)
 
             capture = cv2.VideoCapture(self._camera_source(self.source))
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -178,27 +210,34 @@ class CameraWorker(QThread):
                     continue
 
                 height, width = frame.shape[:2]
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                gray = cv2.equalizeHist(gray)
-                faces = detector.detectMultiScale(
-                    gray,
-                    scaleFactor=1.1,
-                    minNeighbors=5,
-                    minSize=(48, 48),
-                )
-                face = max(faces, key=lambda rect: rect[2] * rect[3]) if len(faces) else None
-                center_x = width // 2
-                center_y = height // 2
-                cv2.drawMarker(
-                    frame,
-                    (center_x, center_y),
-                    (0, 0, 255),
-                    cv2.MARKER_CROSS,
-                    18,
-                    2,
-                )
+                desired = {
+                    "left_eye": (int(width * 0.40), int(height * 0.42)),
+                    "right_eye": (int(width * 0.60), int(height * 0.42)),
+                    "mouth": (int(width * 0.50), int(height * 0.62)),
+                }
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = detector.detect(mp_image)
 
-                if face is None:
+                points = None
+                if result.face_landmarks:
+                    landmarks = result.face_landmarks[0]
+                    points = {
+                        "left_eye": (
+                            int(landmarks[33].x * width),
+                            int(landmarks[33].y * height),
+                        ),
+                        "right_eye": (
+                            int(landmarks[263].x * width),
+                            int(landmarks[263].y * height),
+                        ),
+                        "mouth": (
+                            int(landmarks[13].x * width),
+                            int(landmarks[13].y * height),
+                        ),
+                    }
+
+                if points is None:
                     cv2.putText(
                         frame,
                         "Rosto nao detetado",
@@ -209,31 +248,29 @@ class CameraWorker(QThread):
                         2,
                         cv2.LINE_AA,
                     )
-                    self.face_metrics.emit(
-                        "Rosto não detetado"
-                    )
+                    self.face_metrics.emit("Rosto não detetado")
                 else:
-                    x, y, face_w, face_h = map(int, face)
-                    face_x = x + face_w // 2
-                    face_y = y + face_h // 2
-                    error_x = face_x - center_x
-                    error_y = face_y - center_y
-                    self.face_samples.add(error_x / width, error_y / height)
+                    for name in ("left_eye", "right_eye", "mouth"):
+                        current = points[name]
+                        target = desired[name]
+                        cv2.circle(frame, current, 6, (0, 255, 0), -1)
+                        cv2.circle(frame, target, 7, (0, 0, 255), 2)
+                        cv2.line(frame, current, target, (0, 255, 255), 1)
 
-                    cv2.rectangle(
-                        frame, (x, y), (x + face_w, y + face_h), (0, 255, 0), 2
-                    )
-                    cv2.circle(frame, (face_x, face_y), 6, (0, 255, 0), -1)
-                    cv2.line(
-                        frame,
-                        (face_x, face_y),
-                        (center_x, center_y),
-                        (0, 255, 255),
-                        2,
-                    )
+                    eye_mid_x = (points["left_eye"][0] + points["right_eye"][0]) / 2
+                    eye_mid_y = (points["left_eye"][1] + points["right_eye"][1]) / 2
+                    target_eye_mid_x = (
+                        desired["left_eye"][0] + desired["right_eye"][0]
+                    ) / 2
+                    target_eye_mid_y = (
+                        desired["left_eye"][1] + desired["right_eye"][1]
+                    ) / 2
+                    error_x = eye_mid_x - target_eye_mid_x
+                    error_y = eye_mid_y - target_eye_mid_y
+                    self.face_samples.add(error_x / width, error_y / height)
                     cv2.putText(
                         frame,
-                        f"Erro: x={error_x:+d}px y={error_y:+d}px",
+                        f"Erro olhos: x={error_x:+.0f}px y={error_y:+.0f}px",
                         (15, 30),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.6,
@@ -242,7 +279,8 @@ class CameraWorker(QThread):
                         cv2.LINE_AA,
                     )
                     self.face_metrics.emit(
-                        f"Centro do rosto: Δx={error_x:+d}px, Δy={error_y:+d}px"
+                        f"Olhos: Δx={error_x:+.0f}px, Δy={error_y:+.0f}px  |  "
+                        f"Boca: ({points['mouth'][0]}, {points['mouth'][1]}) px"
                     )
 
                 rgb_display = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -258,10 +296,12 @@ class CameraWorker(QThread):
 
         except Exception as exc:
             failed = True
-            self.status_changed.emit(f"Erro na câmara/OpenCV: {exc}")
+            self.status_changed.emit(f"Erro na câmara/MediaPipe: {exc}")
         finally:
             if capture is not None:
                 capture.release()
+            if detector is not None:
+                detector.close()
             if not failed:
                 self.status_changed.emit("Câmara parada")
 
@@ -673,8 +713,8 @@ class RobotWindow(QMainWindow):
 
         warning = QLabel(
             "Calibração e seguimento movem os motores. Apoie mecanicamente o braço, "
-            "mantenha a pessoa e as mãos fora da zona de movimento. A deteção usa "
-            "OpenCV Haar: é simples, mas pode falhar com rostos de perfil ou pouca luz."
+            "mantenha a pessoa e as mãos fora da zona de movimento. A câmara usa "
+            "MediaPipe Face Landmarker com os três pontos do notebook V3.1."
         )
         warning.setWordWrap(True)
         warning.setStyleSheet(
@@ -713,21 +753,29 @@ class RobotWindow(QMainWindow):
         connection_layout.addWidget(self.motor_connection_label, 1)
         root.addWidget(connection_box)
 
-        camera_box = QGroupBox("Câmara e centro do rosto (OpenCV)")
+        camera_box = QGroupBox("Câmara e deteção facial (MediaPipe V3.1)")
         camera_layout = QHBoxLayout(camera_box)
         self.camera_source = QLineEdit(str(self.config.get("camera_source", "")))
         self.camera_source.setPlaceholderText("URL do stream ou índice, p. ex. 0")
+        self.model_path = QLineEdit(
+            str(self.config.get("model_path", APP_DIR / "face_landmarker.task"))
+        )
+        self.model_browse_button = QPushButton("Modelo…")
+        self.model_browse_button.clicked.connect(self._browse_model)
         self.camera_button = QPushButton("Iniciar câmara")
         self.camera_button.clicked.connect(self._toggle_camera)
         camera_layout.addWidget(QLabel("Origem:"))
         camera_layout.addWidget(self.camera_source, 2)
+        camera_layout.addWidget(QLabel("Modelo:"))
+        camera_layout.addWidget(self.model_path, 2)
+        camera_layout.addWidget(self.model_browse_button)
         camera_layout.addWidget(self.camera_button)
         root.addWidget(camera_box)
 
         content = QHBoxLayout()
         self.video_label = QLabel(
             "Pré-visualização da câmara\n"
-            "O centro vermelho é o alvo fixo."
+            "O modelo face_landmarker.task será descarregado ao iniciar, se faltar."
         )
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(640, 480)
@@ -796,6 +844,7 @@ class RobotWindow(QMainWindow):
             lambda _index: self._schedule_config_save()
         )
         self.camera_source.textEdited.connect(self._schedule_config_save)
+        self.model_path.textEdited.connect(self._schedule_config_save)
         self.step_control.valueChanged.connect(
             lambda _value: self._schedule_config_save()
         )
@@ -832,6 +881,7 @@ class RobotWindow(QMainWindow):
     def _save_config(self) -> None:
         self.config.update(
             camera_source=self.camera_source.text().strip(),
+            model_path=self.model_path.text().strip(),
             serial_port=self.port_combo.currentText().strip(),
             baud=int(self.baud_combo.currentData()),
             manual_step_deg=float(self.step_control.value()),
@@ -902,6 +952,7 @@ class RobotWindow(QMainWindow):
         pose = calibration.get("pose_encoder_deg") if isinstance(calibration, dict) else None
         setup_matches = (
             calibration.get("camera_source") == self.camera_source.text().strip()
+            and calibration.get("model_path") == self.model_path.text().strip()
             and calibration.get("serial_port") == self.port_combo.currentText().strip()
             and calibration.get("baud") == int(self.baud_combo.currentData())
         )
@@ -947,6 +998,7 @@ class RobotWindow(QMainWindow):
             or motors[0] == motors[1]
             or any(motor not in MOTOR_IDS for motor in motors)
             or not isinstance(calibration.get("camera_source"), str)
+            or not isinstance(calibration.get("model_path"), str)
             or not isinstance(calibration.get("serial_port"), str)
             or not isinstance(calibration.get("baud"), int)
             or not isinstance(jacobian, list)
@@ -1191,6 +1243,7 @@ class RobotWindow(QMainWindow):
                 str(i): self.calibration_pose_encoder_deg[i] for i in MOTOR_IDS
             },
             "camera_source": self.camera_source.text().strip(),
+            "model_path": self.model_path.text().strip(),
             "serial_port": self.port_combo.currentText().strip(),
             "baud": int(self.baud_combo.currentData()),
             "step_deg": CALIBRATION_STEP_DEG,
@@ -1230,6 +1283,7 @@ class RobotWindow(QMainWindow):
             return False
         if (
             calibration.get("camera_source") != self.camera_source.text().strip()
+            or calibration.get("model_path") != self.model_path.text().strip()
             or calibration.get("serial_port") != self.port_combo.currentText().strip()
             or calibration.get("baud") != int(self.baud_combo.currentData())
         ):
@@ -1460,6 +1514,17 @@ class RobotWindow(QMainWindow):
             self.torque_off_requested.emit(dxl_id)
 
     @Slot()
+    def _browse_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar modelo MediaPipe",
+            self.model_path.text(),
+            "MediaPipe task (*.task);;Todos os ficheiros (*)",
+        )
+        if path:
+            self.model_path.setText(path)
+
+    @Slot()
     def _toggle_camera(self) -> None:
         if self.camera_worker is not None and self.camera_worker.isRunning():
             if self.calibration_active:
@@ -1478,7 +1543,11 @@ class RobotWindow(QMainWindow):
             return
 
         self.face_samples = FaceSamples()
-        self.camera_worker = CameraWorker(self.camera_source.text(), self.face_samples)
+        self.camera_worker = CameraWorker(
+            self.camera_source.text(),
+            self.model_path.text(),
+            self.face_samples,
+        )
         self.camera_worker.frame_ready.connect(self._show_frame)
         self.camera_worker.status_changed.connect(self._set_status)
         self.camera_worker.face_metrics.connect(self._on_face_metrics)

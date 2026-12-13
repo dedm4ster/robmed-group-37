@@ -1,8 +1,8 @@
 # GUI do robô (Windows/Linux)
 
-Aplicação Qt para visualizar o rosto e comandar os quatro Dynamixel. A deteção
-usa o classificador Haar frontal incluído com OpenCV; não requer MediaPipe nem
-um ficheiro de modelo separado.
+Aplicação Qt para visualizar o rosto e comandar os quatro Dynamixel. A câmara
+usa o MediaPipe Face Landmarker e os três pontos faciais do notebook
+`camera_only_codeV3.1.ipynb` (olho esquerdo, olho direito e boca).
 
 ## Instalação no Windows
 
@@ -45,8 +45,13 @@ motores estão assumidos como `1, 2, 3, 4`.
 
 ## Configuração e calibração
 
-As opções de câmara, porta, baud rate, passo manual e dados de calibração são
-guardados automaticamente em `robot_config.json`, junto à aplicação.
+As opções de câmara, caminho do modelo, porta, baud rate, passo manual e dados
+de calibração são guardados automaticamente em `robot_config.json`, junto à
+aplicação.
+
+O caminho predefinido do modelo é `face_landmarker.task`. Se o ficheiro não
+existir, a aplicação tenta descarregá-lo automaticamente na primeira vez que a
+câmara é iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.
 
 1. Ligue os motores e a câmara; mantenha o rosto visível e imóvel.
 2. Apoie mecanicamente o braço e mantenha pessoas fora da zona de movimento.
@@ -57,10 +62,10 @@ guardados automaticamente em `robot_config.json`, junto à aplicação.
 5. Clique **Iniciar seguimento** para centrar o rosto. Se o rosto deixar de ser
    detetado, o robô deixa de receber novos alvos e mantém a última posição.
 
-A calibração local depende da pose do braço, da câmara e da distância do rosto.
+A calibração local usa o erro do ponto médio dos olhos em relação ao alvo
+definido na imagem e depende da pose do braço, da câmara e da distância do rosto.
 Se a pose, a porta, o baud rate ou a origem da câmara mudar, será necessário
-calibrar novamente. O detetor Haar é simples e pode falhar com rostos de perfil
-ou iluminação fraca.
+calibrar novamente.
 
 ## Controlos e avisos
 
