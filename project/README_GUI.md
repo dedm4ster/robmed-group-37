@@ -65,6 +65,12 @@ iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.
    recuperada, clique **Iniciar seguimento**. Se perder o rosto, o robô mantém
    a última pose.
 
+A tabela de calibração mostra os coeficientes X/Y/Z de cada motor em `%/°`.
+Também podem ser ajustados manualmente; qualquer alteração é guardada e a
+calibração é recalculada. O seguimento continua a usar apenas os três motores
+mais independentes, mantendo o quarto fixo. Valores por configurar começam a
+zero e não contam como uma medição útil até serem ajustados ou medidos.
+
 X/Y vêm do ponto médio dos olhos face ao alvo do notebook; Z é estimado pela
 separação aparente entre os olhos (alvo de 20% da largura da imagem). Z é relativo,
 não uma distância métrica. A calibração depende da pose do braço, da câmara e da

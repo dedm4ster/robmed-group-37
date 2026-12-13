@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -694,6 +695,9 @@ class RobotWindow(QMainWindow):
         self.manual_calibration_start = None
         self.follow_active = False
         self.follow_targets = {}
+        self._refreshing_calibration_controls = False
+        self.calibration_coefficient_controls = {}
+        self.calibration_row_status = {}
 
         self.config_save_timer = QTimer(self)
         self.config_save_timer.setSingleShot(True)
@@ -816,7 +820,9 @@ class RobotWindow(QMainWindow):
         instructions = QLabel(
             "X/Y usam o ponto médio dos olhos; Z usa a separação aparente entre eles. "
             "Escolhe um motor, regista a pose, move-o manualmente 4–15° e regista "
-            "o efeito. Repete para os quatro; regressa à pose de referência entre medições."
+            "o efeito. Repete para os quatro; regressa à pose de referência entre medições. "
+            "A tabela mostra o efeito por grau (não um desvio fixo) e permite ajustar "
+            "os coeficientes. O seguimento usa os três motores mais independentes."
         )
         instructions.setWordWrap(True)
         calibration_layout.addWidget(instructions)
@@ -838,12 +844,40 @@ class RobotWindow(QMainWindow):
         calibration_row.addWidget(self.calibration_result_button)
         calibration_row.addWidget(self.follow_button)
         calibration_layout.addLayout(calibration_row)
+
+        coefficients = QGridLayout()
+        for column, heading in enumerate(
+            ("Motor", "X (%/°)", "Y (%/°)", "Z (%/°)", "Estado")
+        ):
+            coefficients.addWidget(QLabel(heading), 0, column)
+        for row, dxl_id in enumerate(MOTOR_IDS, start=1):
+            coefficients.addWidget(QLabel(f"ID {dxl_id}"), row, 0)
+            self.calibration_coefficient_controls[dxl_id] = []
+            for axis in range(3):
+                control = QDoubleSpinBox()
+                control.setRange(-1_000_000.0, 1_000_000.0)
+                control.setDecimals(4)
+                control.setSingleStep(0.01)
+                control.setSuffix("%/°")
+                control.setToolTip(
+                    "Efeito estimado neste eixo da imagem por grau de rotação do motor."
+                )
+                control.valueChanged.connect(
+                    lambda value, motor=dxl_id, component=axis:
+                    self._on_calibration_coefficient_changed(
+                        motor, component, value
+                    )
+                )
+                coefficients.addWidget(control, row, axis + 1)
+                self.calibration_coefficient_controls[dxl_id].append(control)
+            status = QLabel("Por configurar")
+            self.calibration_row_status[dxl_id] = status
+            coefficients.addWidget(status, row, 4)
+        calibration_layout.addLayout(coefficients)
+
         self.calibration_status = QLabel("Calibração: necessária")
         self.calibration_status.setWordWrap(True)
         calibration_layout.addWidget(self.calibration_status)
-        self.calibration_values = QLabel("Medições por motor: —")
-        self.calibration_values.setWordWrap(True)
-        calibration_layout.addWidget(self.calibration_values)
         right_layout.addWidget(calibration_box)
 
         step_row = QHBoxLayout()
@@ -949,19 +983,42 @@ class RobotWindow(QMainWindow):
         }
 
     def _update_calibration_values(self) -> None:
-        if not self.calibration_columns:
-            self.calibration_values.setText("Medições por motor: —")
-            return
         degrees_to_radians = math.pi / 180.0
-        lines = []
-        for dxl_id in sorted(self.calibration_columns):
-            x, y, z = self.calibration_columns[dxl_id]
-            lines.append(
-                f"ID {dxl_id}: X {x * degrees_to_radians * 100:+.2f}%/°; "
-                f"Y {y * degrees_to_radians * 100:+.2f}%/°; "
-                f"Z {z * degrees_to_radians * 100:+.2f}%/°"
-            )
-        self.calibration_values.setText("Medições por motor:\n" + "\n".join(lines))
+        self._refreshing_calibration_controls = True
+        try:
+            for dxl_id in MOTOR_IDS:
+                configured = dxl_id in self.calibration_columns
+                values = self.calibration_columns.get(dxl_id, (0.0, 0.0, 0.0))
+                for control, value in zip(
+                    self.calibration_coefficient_controls[dxl_id], values
+                ):
+                    control.setValue(value * degrees_to_radians * 100.0)
+                self.calibration_row_status[dxl_id].setText(
+                    "Configurado" if configured else "Por configurar"
+                )
+        finally:
+            self._refreshing_calibration_controls = False
+
+    def _on_calibration_coefficient_changed(
+        self, dxl_id: int, axis: int, display_value: float
+    ) -> None:
+        if self._refreshing_calibration_controls:
+            return
+        column = list(self.calibration_columns.get(dxl_id, (0.0, 0.0, 0.0)))
+        column[axis] = float(display_value) * 180.0 / (math.pi * 100.0)
+        self.calibration_columns[dxl_id] = tuple(column)
+        self._update_calibration_values()
+        self._persist_manual_calibration()
+        self._rebuild_calibration()
+        self._save_config()
+        self._refresh_action_buttons()
+
+    def _persist_manual_calibration(self) -> None:
+        self.config["manual_calibration"] = {
+            "columns": {str(i): list(col) for i, col in self.calibration_columns.items()},
+            "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
+            "setup": self.manual_calibration_setup,
+        }
 
     def _refresh_action_buttons(self) -> None:
         camera_ready = self._camera_is_running()
@@ -982,6 +1039,9 @@ class RobotWindow(QMainWindow):
             and not self.follow_active and sample_pending
         )
         self.calibration_motor_combo.setEnabled(not sample_pending and not self.follow_active)
+        for controls in self.calibration_coefficient_controls.values():
+            for control in controls:
+                control.setEnabled(not sample_pending and not self.follow_active)
         self.follow_button.setText(
             "Parar seguimento" if self.follow_active else "Iniciar seguimento"
         )
@@ -1032,7 +1092,7 @@ class RobotWindow(QMainWindow):
             measured = len(self.calibration_columns)
             if measured:
                 self.calibration_status.setText(
-                    f"Calibração manual parcial: {measured}/4 motores medidos; "
+                    f"Calibração manual parcial: {measured}/4 motores configurados; "
                     "falta um conjunto independente de X/Y/Z."
                 )
             else:
@@ -1159,11 +1219,7 @@ class RobotWindow(QMainWindow):
             "features": features,
             "setup": setup,
         }
-        self.config["manual_calibration"] = {
-            "columns": {str(i): list(col) for i, col in self.calibration_columns.items()},
-            "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
-            "setup": self.manual_calibration_setup,
-        }
+        self._persist_manual_calibration()
         self._save_config()
         self.calibration_status.setText(
             f"ID {dxl_id}: pose inicial {self.manual_calibration_start['position_deg']:+.1f}° "
@@ -1239,11 +1295,7 @@ class RobotWindow(QMainWindow):
         )
         self._update_calibration_values()
         self.manual_calibration_start = None
-        self.config["manual_calibration"] = {
-            "columns": {str(i): list(col) for i, col in self.calibration_columns.items()},
-            "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
-            "setup": self.manual_calibration_setup,
-        }
+        self._persist_manual_calibration()
         self._rebuild_calibration()
         self._save_config()
         self._refresh_action_buttons()
@@ -1275,7 +1327,8 @@ class RobotWindow(QMainWindow):
         count = len(self.calibration_columns)
         if triplet is None:
             self.calibration_status.setText(
-                f"Medições guardadas: {count}/4. Ainda não há três eixos independentes para X/Y/Z."
+                f"Vetores configurados: {count}/4. Ainda não há três efeitos "
+                "independentes para X/Y/Z."
             )
             return
 
@@ -1290,7 +1343,11 @@ class RobotWindow(QMainWindow):
                 str(i): list(column) for i, column in self.calibration_columns.items()
             },
             "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
-            **self._current_setup(),
+            **(
+                self.manual_calibration_setup
+                if isinstance(self.manual_calibration_setup, dict)
+                else self._current_setup()
+            ),
             "target_eye_separation_frac": TARGET_EYE_SEPARATION_FRAC,
         }
         self.config["calibration"] = self.calibration_data
@@ -1303,8 +1360,8 @@ class RobotWindow(QMainWindow):
             )
         else:
             self.calibration_status.setText(
-                f"Medições XYZ guardadas ({count}/4). Regressa à pose de referência "
-                "para ativar o seguimento."
+                f"Vetores XYZ configurados ({count}/4). Regressa à pose de "
+                "referência para ativar o seguimento."
             )
 
     def _calibration_pose_matches(self) -> bool:
