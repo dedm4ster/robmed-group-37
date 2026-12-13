@@ -1,21 +1,12 @@
 # GUI do robô (Windows/Linux)
 
-Esta primeira versão inclui:
-
-- pré-visualização da câmara;
-- MediaPipe Face Landmarker, com os pontos dos olhos e da boca do notebook
-  `camera_only_codeV3.1.ipynb`;
-- estado dos quatro motores Dynamixel;
-- movimento manual de cada motor por alvo angular ou pequenos incrementos.
-
-O seguimento facial é visual nesta versão: **a deteção ainda não comanda
-automaticamente os motores**. Primeiro valide a câmara, a comunicação e o
-sentido dos movimentos manuais.
+Aplicação Qt para visualizar o rosto e comandar os quatro Dynamixel. A deteção
+usa o classificador Haar frontal incluído com OpenCV; não requer MediaPipe nem
+um ficheiro de modelo separado.
 
 ## Instalação no Windows
 
-Recomenda-se Python 3.11, como no ambiente em que o notebook foi testado.
-Abra PowerShell nesta pasta e execute:
+Recomenda-se Python 3.11. Abra PowerShell nesta pasta:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -25,8 +16,7 @@ pip install -r requirements-gui.txt
 python robot_gui.py
 ```
 
-Se a política do PowerShell impedir a ativação do ambiente, pode executar
-diretamente:
+Se a ativação do ambiente estiver bloqueada:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-gui.txt
@@ -43,31 +33,44 @@ pip install -r requirements-gui.txt
 python robot_gui.py
 ```
 
-Selecione a porta apresentada pela aplicação (por exemplo, `COM4` no Windows,
-`/dev/ttyUSB0` ou `/dev/ttyACM0` no Linux) e baud rate `1000000`. Os IDs estão
-assumidos como `1, 2, 3, 4`.
-
-## Câmara e modelo facial
-
-Por omissão, a origem da câmara é o URL ESP32 usado pelo notebook:
+Selecione a porta serial, baud rate `1000000` e a origem da câmara. A origem
+predefinida é o stream ESP32 usado pelo notebook:
 
 ```text
 http://10.251.0.193:81/stream
 ```
 
-Pode substituí-lo por outro URL ou por um índice de câmara local, por exemplo
-`0`. Se `face_landmarker.task` não existir no caminho indicado, a aplicação
-tenta descarregá-lo automaticamente para esse caminho na primeira utilização.
-É necessária ligação à Internet para esse primeiro descarregamento.
+Também pode indicar o índice de uma câmara local, por exemplo `0`. Os IDs dos
+motores estão assumidos como `1, 2, 3, 4`.
 
-## Controlos manuais e avisos
+## Configuração e calibração
 
-- Ao ligar, a posição atual de cada motor passa a ser o zero temporário.
-- O limite inicial de comandos é ±30° em relação a esse zero; o passo manual
-  começa em 2°.
-- A aplicação ativa torque apenas no motor comandado e pede torque-off ao
-  desligar ou fechar.
-- Desligar torque pode fazer o braço ceder sob gravidade. Apoie mecanicamente
-  o braço e mantenha pessoas fora da zona de movimento durante os testes.
-- Os limites angulares não substituem batentes, validação mecânica nem uma
+As opções de câmara, porta, baud rate, passo manual e dados de calibração são
+guardados automaticamente em `robot_config.json`, junto à aplicação.
+
+1. Ligue os motores e a câmara; mantenha o rosto visível e imóvel.
+2. Apoie mecanicamente o braço e mantenha pessoas fora da zona de movimento.
+3. Clique **Calibrar motores**. O programa mantém a pose atual, testa cada motor
+   individualmente com um movimento de 2° e regressa à pose inicial.
+4. A aplicação calcula o efeito de cada motor na posição do centro facial,
+   escolhe os dois eixos mais independentes e guarda a calibração no JSON.
+5. Clique **Iniciar seguimento** para centrar o rosto. Se o rosto deixar de ser
+   detetado, o robô deixa de receber novos alvos e mantém a última posição.
+
+A calibração local depende da pose do braço, da câmara e da distância do rosto.
+Se a pose, a porta, o baud rate ou a origem da câmara mudar, será necessário
+calibrar novamente. O detetor Haar é simples e pode falhar com rostos de perfil
+ou iluminação fraca.
+
+## Controlos e avisos
+
+- O zero temporário de cada junta é a posição lida ao ligar; pode redefini-lo
+  com **Definir zero na pose atual**. Redefinir os zeros invalida a calibração.
+- O limite inicial de movimento é ±30° relativo ao zero e o passo manual começa
+  em 2°. Estes valores não substituem limites mecânicos.
+- A calibração ativa torque nos quatro motores para manter a pose enquanto
+  testa uma junta. O seguimento automático controla dois eixos; os restantes
+  mantêm a pose.
+- Desligar torque ou fechar a aplicação pode fazer o braço ceder sob gravidade.
+  Apoie-o mecanicamente durante os testes; esta aplicação não substitui uma
   paragem de emergência física.

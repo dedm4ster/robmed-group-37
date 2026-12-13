@@ -2,3 +2,5 @@
 __pycache__/
 *.py[cod]
 .venv/
+/project/robot_config.json
+/project/robot_config.json.tmp
