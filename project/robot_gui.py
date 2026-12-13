@@ -3,8 +3,9 @@
 Run from this directory after installing requirements-gui.txt:
     python robot_gui.py
 
-The application identifies Pan/Tilt motors from image motion and centers the
-midpoint between the eyes; unused motors are left in place.
+Pan/Tilt are assigned manually: jog each motor with the − / + buttons, then
+choose its axis and observed direction. Centering uses fixed steps; unused
+motors are left in place.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from PySide6.QtGui import QCloseEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -55,23 +57,23 @@ MAX_RELATIVE_LIMIT_DEG = 180.0
 PROFILE_VELOCITY = 10
 PROFILE_ACCELERATION = 5
 FOLLOW_PERIOD_MS = 100
-FOLLOW_GAIN = 0.20
 FOLLOW_DEADBAND = 0.012
 FOLLOW_MAX_STEP_DEG = 0.4
 FACE_TARGET_X_FRAC = 0.50
 FACE_TARGET_Y_FRAC = 0.42
-AXIS_TEST_STEP_DEG = 4.0
-AXIS_TEST_MIN_SHIFT = 0.005
-AXIS_TEST_AXIS_RATIO = 1.5
+MANUAL_STEP_DEFAULT_DEG = 2.0
+FOLLOW_STEP_DEFAULT_DEG = 0.25
+MANUAL_STEP_RANGE = (0.1, 10.0)
+FOLLOW_STEP_RANGE = (0.05, FOLLOW_MAX_STEP_DEG)
 
 DEFAULT_MOTOR_LIMITS = {
     dxl_id: (-SOFT_LIMIT_DEG, SOFT_LIMIT_DEG) for dxl_id in MOTOR_IDS
 }
 DEFAULT_FACE_TRACKING = {
     "pan_motor_id": None,
-    "pan_response_per_degree": None,
+    "pan_direction": 1,
     "tilt_motor_id": None,
-    "tilt_response_per_degree": None,
+    "tilt_direction": 1,
     "camera_source": None,
     "model_path": None,
 }
@@ -109,21 +111,49 @@ def serialize_motor_limits(
     }
 
 
+def normalize_step(value, default: float, limits: tuple[float, float]) -> float:
+    """Clamp a manual/follow step to a safe, finite value."""
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return max(limits[0], min(limits[1], numeric))
+
+
+def _legacy_direction(response) -> int | None:
+    """Convert an old response-per-degree value to a fixed-step direction."""
+    try:
+        numeric = float(response)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or abs(numeric) < 1e-8:
+        return None
+    return -1 if numeric > 0 else 1
+
+
 def normalize_face_tracking(configured) -> dict:
     tracking = dict(DEFAULT_FACE_TRACKING)
     if not isinstance(configured, dict):
         return tracking
     for axis in ("pan", "tilt"):
         motor_id = configured.get(f"{axis}_motor_id")
-        response = configured.get(f"{axis}_response_per_degree")
-        if motor_id in MOTOR_IDS and not isinstance(motor_id, bool):
-            try:
-                response = float(response)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(response) and abs(response) >= 1e-8:
-                tracking[f"{axis}_motor_id"] = int(motor_id)
-                tracking[f"{axis}_response_per_degree"] = response
+        if motor_id not in MOTOR_IDS or isinstance(motor_id, bool):
+            continue
+        direction = configured.get(f"{axis}_direction")
+        if direction is None:
+            direction = _legacy_direction(
+                configured.get(f"{axis}_response_per_degree")
+            )
+        try:
+            direction = int(direction)
+        except (TypeError, ValueError):
+            direction = 1
+        if direction not in (-1, 1):
+            direction = 1
+        tracking[f"{axis}_motor_id"] = int(motor_id)
+        tracking[f"{axis}_direction"] = direction
     tracking["camera_source"] = (
         configured.get("camera_source")
         if isinstance(configured.get("camera_source"), str)
@@ -149,21 +179,6 @@ def normalize_face_tracking(configured) -> dict:
     return tracking
 
 
-def classify_axis_response(response_x: float, response_y: float) -> str | None:
-    minimum_response = AXIS_TEST_MIN_SHIFT / AXIS_TEST_STEP_DEG
-    if (
-        abs(response_x) >= AXIS_TEST_AXIS_RATIO * abs(response_y)
-        and abs(response_x) >= minimum_response
-    ):
-        return "pan"
-    if (
-        abs(response_y) >= AXIS_TEST_AXIS_RATIO * abs(response_x)
-        and abs(response_y) >= minimum_response
-    ):
-        return "tilt"
-    return None
-
-
 DEFAULT_CONFIG = {
     "version": 1,
     "camera_source": "http://10.251.0.193:81/stream",
@@ -171,6 +186,8 @@ DEFAULT_CONFIG = {
     "serial_port": "COM4" if os.name == "nt" else "/dev/ttyUSB0",
     "baud": 1_000_000,
     "motor_limits": serialize_motor_limits(DEFAULT_MOTOR_LIMITS),
+    "manual_step_deg": MANUAL_STEP_DEFAULT_DEG,
+    "follow_step_deg": FOLLOW_STEP_DEFAULT_DEG,
     "face_tracking_2d": dict(DEFAULT_FACE_TRACKING),
 }
 
@@ -675,18 +692,28 @@ class RobotWindow(QMainWindow):
             self.config.get("face_tracking_2d")
         )
         self.config["face_tracking_2d"] = dict(self.face_tracking)
+        self.manual_step_deg = normalize_step(
+            self.config.get("manual_step_deg"),
+            MANUAL_STEP_DEFAULT_DEG,
+            MANUAL_STEP_RANGE,
+        )
+        self.follow_step_deg = normalize_step(
+            self.config.get("follow_step_deg"),
+            FOLLOW_STEP_DEFAULT_DEG,
+            FOLLOW_STEP_RANGE,
+        )
+        self.config["manual_step_deg"] = self.manual_step_deg
+        self.config["follow_step_deg"] = self.follow_step_deg
         self.config.pop("calibration", None)
         self.config.pop("manual_calibration", None)
         self.config.pop("motor_settings", None)
-        self.config.pop("manual_step_deg", None)
         self.camera_worker = None
         self.motor_connected = False
         self.motor_states = {}
         self.face_samples = FaceSamples()
         self.follow_active = False
         self.follow_targets: dict[int, float] = {}
-        self.axis_test_state = None
-        self.axis_test_result = None
+        self.manual_targets: dict[int, float] = {}
 
         self.config_save_timer = QTimer(self)
         self.config_save_timer.setSingleShot(True)
@@ -796,55 +823,72 @@ class RobotWindow(QMainWindow):
         self.face_status = QLabel("Rosto: —")
         self.face_status.setWordWrap(True)
         right_layout.addWidget(self.face_status)
-        tracking_box = QGroupBox("Centrar rosto — identificar Pan/Tilt")
+        tracking_box = QGroupBox("Centrar rosto — Pan/Tilt manual")
         tracking_layout = QVBoxLayout(tracking_box)
         instructions = QLabel(
-            "O seguimento usa apenas o ponto médio dos olhos (alvo: centro horizontal, "
-            "42% da altura). Testa um motor de cada vez; a câmara identifica o eixo "
-            "e o sentido. Os restantes motores ficam parados."
+            "Usa os botões − / + de cada motor para ver qual move a imagem na "
+            "horizontal e qual move na vertical. Depois escolhe o motor, o eixo e "
+            "o sentido observado ao clicar em +. O seguimento usa passos fixos e "
+            "não precisa de calibração automática. O alvo é o centro horizontal e "
+            "42% da altura."
         )
         instructions.setWordWrap(True)
         tracking_layout.addWidget(instructions)
 
-        test_row = QHBoxLayout()
-        self.axis_test_motor_combo = QComboBox()
-        for dxl_id in MOTOR_IDS:
-            self.axis_test_motor_combo.addItem(f"Motor ID {dxl_id}", dxl_id)
-        self.axis_test_button = QPushButton("Testar motor")
-        self.axis_test_button.clicked.connect(self._start_axis_test)
-        self.axis_test_result_button = QPushButton("Registar resposta")
-        self.axis_test_result_button.setEnabled(False)
-        self.axis_test_result_button.clicked.connect(self._complete_axis_test)
-        self.axis_test_cancel_button = QPushButton("Cancelar teste")
-        self.axis_test_cancel_button.setEnabled(False)
-        self.axis_test_cancel_button.clicked.connect(self._cancel_axis_test)
-        test_row.addWidget(self.axis_test_motor_combo)
-        test_row.addWidget(self.axis_test_button)
-        test_row.addWidget(self.axis_test_result_button)
-        test_row.addWidget(self.axis_test_cancel_button)
-        tracking_layout.addLayout(test_row)
-
-        self.axis_test_status = QLabel("Liga motores e câmara para começar.")
-        self.axis_test_status.setWordWrap(True)
-        tracking_layout.addWidget(self.axis_test_status)
+        step_row = QHBoxLayout()
+        step_row.addWidget(QLabel("Passo manual:"))
+        self.manual_step_spin = QDoubleSpinBox()
+        self.manual_step_spin.setRange(*MANUAL_STEP_RANGE)
+        self.manual_step_spin.setDecimals(1)
+        self.manual_step_spin.setSingleStep(0.5)
+        self.manual_step_spin.setSuffix("°")
+        self.manual_step_spin.setValue(self.manual_step_deg)
+        step_row.addWidget(self.manual_step_spin)
+        step_row.addWidget(QLabel("Passo seguimento:"))
+        self.follow_step_spin = QDoubleSpinBox()
+        self.follow_step_spin.setRange(*FOLLOW_STEP_RANGE)
+        self.follow_step_spin.setDecimals(2)
+        self.follow_step_spin.setSingleStep(0.05)
+        self.follow_step_spin.setSuffix("°")
+        self.follow_step_spin.setValue(self.follow_step_deg)
+        step_row.addWidget(self.follow_step_spin)
+        tracking_layout.addLayout(step_row)
 
         assign_row = QHBoxLayout()
-        self.detected_axis_combo = QComboBox()
-        self.detected_axis_combo.addItem("Pan (horizontal)", "pan")
-        self.detected_axis_combo.addItem("Tilt (vertical)", "tilt")
-        self.detected_axis_combo.setEnabled(False)
+        self.assign_motor_combo = QComboBox()
+        for dxl_id in MOTOR_IDS:
+            self.assign_motor_combo.addItem(f"Motor ID {dxl_id}", dxl_id)
+        self.assign_axis_combo = QComboBox()
+        self.assign_axis_combo.addItem("Pan (horizontal)", "pan")
+        self.assign_axis_combo.addItem("Tilt (vertical)", "tilt")
+        self.assign_direction_combo = QComboBox()
+        self.assign_direction_combo.setToolTip(
+            "Escolhe o sentido observado ao clicar em +: para onde o rosto se move "
+            "na imagem."
+        )
         self.assign_axis_button = QPushButton("Guardar atribuição")
         self.assign_axis_button.setEnabled(False)
-        self.assign_axis_button.clicked.connect(self._assign_tested_axis)
-        assign_row.addWidget(QLabel("Atribuir resultado a:"))
-        assign_row.addWidget(self.detected_axis_combo)
+        self.assign_axis_button.clicked.connect(self._assign_manual_axis)
+        assign_row.addWidget(self.assign_motor_combo)
+        assign_row.addWidget(QLabel("como"))
+        assign_row.addWidget(self.assign_axis_combo)
+        assign_row.addWidget(QLabel("sentido:"))
+        assign_row.addWidget(self.assign_direction_combo)
         assign_row.addWidget(self.assign_axis_button)
         tracking_layout.addLayout(assign_row)
 
-        self.pan_assignment_label = QLabel("Pan: não identificado")
-        self.tilt_assignment_label = QLabel("Tilt: não identificado")
+        self.pan_assignment_label = QLabel("Pan: por atribuir")
+        self.tilt_assignment_label = QLabel("Tilt: por atribuir")
+        self.pan_assignment_label.setWordWrap(True)
+        self.tilt_assignment_label.setWordWrap(True)
         tracking_layout.addWidget(self.pan_assignment_label)
         tracking_layout.addWidget(self.tilt_assignment_label)
+
+        self.tracking_status = QLabel(
+            "Liga motores e câmara; usa − / + para testar os motores."
+        )
+        self.tracking_status.setWordWrap(True)
+        tracking_layout.addWidget(self.tracking_status)
 
         self.follow_button = QPushButton("Iniciar centragem")
         self.follow_button.setEnabled(False)
@@ -852,14 +896,33 @@ class RobotWindow(QMainWindow):
         tracking_layout.addWidget(self.follow_button)
         right_layout.addWidget(tracking_box)
 
-        motor_status_box = QGroupBox("Estado dos motores")
-        motor_status_layout = QVBoxLayout(motor_status_box)
+        motor_control_box = QGroupBox("Controlo manual dos motores")
+        motor_control_layout = QVBoxLayout(motor_control_box)
         self.motor_status_labels = {}
+        self.motor_jog_buttons = {}
         for dxl_id in MOTOR_IDS:
+            motor_row = QHBoxLayout()
             label = QLabel(f"ID {dxl_id}: sem leitura")
+            label.setWordWrap(True)
             self.motor_status_labels[dxl_id] = label
-            motor_status_layout.addWidget(label)
-        right_layout.addWidget(motor_status_box)
+            minus_button = QPushButton("−")
+            plus_button = QPushButton("+")
+            minus_button.setFixedWidth(38)
+            plus_button.setFixedWidth(38)
+            minus_button.setToolTip("Diminuir o ângulo relativo ao zero.")
+            plus_button.setToolTip("Aumentar o ângulo relativo ao zero.")
+            minus_button.clicked.connect(
+                lambda _checked=False, motor=dxl_id: self._jog_motor(motor, -1)
+            )
+            plus_button.clicked.connect(
+                lambda _checked=False, motor=dxl_id: self._jog_motor(motor, 1)
+            )
+            self.motor_jog_buttons[dxl_id] = (minus_button, plus_button)
+            motor_row.addWidget(label, 1)
+            motor_row.addWidget(minus_button)
+            motor_row.addWidget(plus_button)
+            motor_control_layout.addLayout(motor_row)
+        right_layout.addWidget(motor_control_box)
         right_layout.addStretch(1)
         content.addWidget(right, 2)
         root.addLayout(content, 1)
@@ -885,7 +948,16 @@ class RobotWindow(QMainWindow):
         )
         self.camera_source.textChanged.connect(self._on_camera_config_edited)
         self.model_path.textChanged.connect(self._on_camera_config_edited)
+        self.manual_step_spin.valueChanged.connect(self._schedule_config_save)
+        self.follow_step_spin.valueChanged.connect(self._schedule_config_save)
+        self.assign_motor_combo.currentIndexChanged.connect(
+            self._on_assignment_selection_changed
+        )
+        self.assign_axis_combo.currentIndexChanged.connect(
+            self._on_assignment_selection_changed
+        )
         self._refresh_tracking_assignments()
+        self._on_assignment_selection_changed(0)
         self._refresh_action_buttons()
 
     @Slot()
@@ -929,6 +1001,8 @@ class RobotWindow(QMainWindow):
             serial_port=self.port_combo.currentText().strip(),
             baud=int(self.baud_combo.currentData()),
             motor_limits=serialize_motor_limits(self.motor_limits),
+            manual_step_deg=float(self.manual_step_spin.value()),
+            follow_step_deg=float(self.follow_step_spin.value()),
             face_tracking_2d=dict(self.face_tracking),
         )
         try:
@@ -1003,18 +1077,24 @@ class RobotWindow(QMainWindow):
         tracking = dict(tracking)
         for axis in ("pan", "tilt"):
             motor_id = tracking.get(f"{axis}_motor_id")
-            response = tracking.get(f"{axis}_response_per_degree")
             if motor_id is None:
+                tracking.pop(f"{axis}_response_per_degree", None)
                 continue
             if isinstance(motor_id, bool) or motor_id not in MOTOR_IDS:
                 raise ValueError(f"ID inválido para {axis.upper()}.")
+            direction = tracking.get(f"{axis}_direction")
+            if direction is None:
+                direction = _legacy_direction(
+                    tracking.get(f"{axis}_response_per_degree")
+                )
             try:
-                response = float(response)
+                direction = int(direction)
             except (TypeError, ValueError):
-                raise ValueError(f"Resposta de calibração inválida para {axis.upper()}.") from None
-            if not math.isfinite(response) or abs(response) < 1e-8:
-                raise ValueError(f"Resposta de calibração inválida para {axis.upper()}.")
-            tracking[f"{axis}_response_per_degree"] = response
+                raise ValueError(f"Sentido inválido para {axis.upper()}.") from None
+            if direction not in (-1, 1):
+                raise ValueError(f"Sentido inválido para {axis.upper()}.")
+            tracking[f"{axis}_direction"] = direction
+            tracking.pop(f"{axis}_response_per_degree", None)
         if (
             tracking.get("pan_motor_id") is not None
             and tracking.get("pan_motor_id") == tracking.get("tilt_motor_id")
@@ -1031,10 +1111,22 @@ class RobotWindow(QMainWindow):
                 "A atribuição Pan/Tilt não está associada à configuração da câmara."
             )
         config["face_tracking_2d"] = normalize_face_tracking(tracking)
+
+        for key, limits, label in (
+            ("manual_step_deg", MANUAL_STEP_RANGE, "passo manual"),
+            ("follow_step_deg", FOLLOW_STEP_RANGE, "passo de seguimento"),
+        ):
+            try:
+                value = float(config.get(key))
+            except (TypeError, ValueError):
+                raise ValueError(f"O {label} é inválido.") from None
+            if not math.isfinite(value) or not limits[0] <= value <= limits[1]:
+                raise ValueError(f"O {label} está fora do intervalo permitido.")
+            config[key] = value
+
         config.pop("calibration", None)
         config.pop("manual_calibration", None)
         config.pop("motor_settings", None)
-        config.pop("manual_step_deg", None)
         return config
 
     @Slot()
@@ -1069,12 +1161,11 @@ class RobotWindow(QMainWindow):
             self.motor_connected
             or self._camera_is_running()
             or self.follow_active
-            or self.axis_test_state is not None
         ):
             QMessageBox.warning(
                 self,
                 "Importação indisponível",
-                "Desliga os motores e a câmara e cancela qualquer teste antes de "
+                "Desliga os motores e a câmara e para a centragem antes de "
                 "importar uma configuração.",
             )
             return
@@ -1111,10 +1202,22 @@ class RobotWindow(QMainWindow):
             self.baud_combo.setCurrentIndex(baud_index)
         self.motor_limits_changed.emit(serialize_motor_limits(self.motor_limits))
         self.config["face_tracking_2d"] = dict(self.face_tracking)
-        self.axis_test_state = None
-        self.axis_test_result = None
+        self.manual_step_spin.setValue(
+            normalize_step(
+                imported.get("manual_step_deg"),
+                MANUAL_STEP_DEFAULT_DEG,
+                MANUAL_STEP_RANGE,
+            )
+        )
+        self.follow_step_spin.setValue(
+            normalize_step(
+                imported.get("follow_step_deg"),
+                FOLLOW_STEP_DEFAULT_DEG,
+                FOLLOW_STEP_RANGE,
+            )
+        )
         self._refresh_tracking_assignments()
-        self.axis_test_status.setText(
+        self.tracking_status.setText(
             "Configuração importada. Confirma os motores Pan/Tilt antes de seguir."
         )
         self.config_save_timer.stop()
@@ -1132,347 +1235,178 @@ class RobotWindow(QMainWindow):
 
     def _refresh_tracking_assignments(self) -> None:
         pan_id = self.face_tracking["pan_motor_id"]
+        pan_direction = self.face_tracking["pan_direction"]
         tilt_id = self.face_tracking["tilt_motor_id"]
+        tilt_direction = self.face_tracking["tilt_direction"]
         setup_matches = (
             self.face_tracking.get("camera_source")
             == self.camera_source.text().strip()
             and self.face_tracking.get("model_path")
             == self.model_path.text().strip()
         )
+
+        def describe(label, motor_id, direction):
+            if motor_id is None:
+                return f"{label}: por atribuir"
+            if label == "Pan":
+                sense = (
+                    "aumentar move o rosto para a esquerda"
+                    if direction == 1
+                    else "aumentar move o rosto para a direita"
+                )
+            else:
+                sense = (
+                    "aumentar move o rosto para cima"
+                    if direction == 1
+                    else "aumentar move o rosto para baixo"
+                )
+            suffix = "" if setup_matches else " (reconfirmar câmara)"
+            return f"{label}: Motor ID {motor_id} — {sense}{suffix}"
+
         self.pan_assignment_label.setText(
-            (
-                f"Pan: Motor ID {pan_id}"
-                if setup_matches else f"Pan: ID {pan_id} (retestar câmara)"
-            ) if pan_id is not None
-            else "Pan: por identificar"
+            describe("Pan", pan_id, pan_direction)
         )
         self.tilt_assignment_label.setText(
-            (
-                f"Tilt: Motor ID {tilt_id}"
-                if setup_matches else f"Tilt: ID {tilt_id} (retestar câmara)"
-            ) if tilt_id is not None
-            else "Tilt: por identificar"
+            describe("Tilt", tilt_id, tilt_direction)
         )
         self.config["face_tracking_2d"] = dict(self.face_tracking)
 
-    def _axis_test_ready(self) -> bool:
-        test = self.axis_test_state
-        if test is None or not self.face_samples.is_stable():
-            return False
-        return self._axis_test_motor_at_target()
+    @Slot(int)
+    def _on_assignment_selection_changed(self, _index: int) -> None:
+        axis = str(self.assign_axis_combo.currentData())
+        direction = int(self.face_tracking.get(f"{axis}_direction", 1))
+        if axis == "pan":
+            labels = {
+                1: "Aumentar ângulo move o rosto para a esquerda",
+                -1: "Aumentar ângulo move o rosto para a direita",
+            }
+        else:
+            labels = {
+                1: "Aumentar ângulo move o rosto para cima",
+                -1: "Aumentar ângulo move o rosto para baixo",
+            }
+        self.assign_direction_combo.blockSignals(True)
+        self.assign_direction_combo.clear()
+        for value in (1, -1):
+            self.assign_direction_combo.addItem(labels[value], value)
+        combo_index = self.assign_direction_combo.findData(direction)
+        if combo_index >= 0:
+            self.assign_direction_combo.setCurrentIndex(combo_index)
+        self.assign_direction_combo.blockSignals(False)
 
-    def _axis_test_motor_at_target(self) -> bool:
-        test = self.axis_test_state
-        if test is None:
-            return False
-        state = self.motor_states.get(test["motor_id"])
-        if state is None:
-            return False
-        return (
-            abs(state["position_deg"] - test["target_position_deg"]) <= 0.8
-            and abs(state["velocity_deg_s"]) <= 1.0
-        )
-
-    @Slot()
-    def _start_axis_test(self) -> None:
-        if self.follow_active or self.axis_test_state is not None:
+    @Slot(int, int)
+    def _jog_motor(self, dxl_id: int, direction: int) -> None:
+        if not self.motor_connected:
+            self._show_error("Liga os motores antes de os mover.")
             return
-        if not self.motor_connected or not self._camera_is_running():
-            self._show_error("Liga os motores e a câmara antes de identificar Pan/Tilt.")
+        if self.follow_active:
+            self._show_error("Para a centragem antes de mover manualmente.")
             return
-        if not self.face_samples.is_stable():
-            self._show_error("Mantém o rosto imóvel até os pontos ficarem estáveis.")
-            return
-
-        dxl_id = int(self.axis_test_motor_combo.currentData())
         state = self.motor_states.get(dxl_id)
-        before = self.face_samples.average(window_s=0.5, min_count=4)
         if state is None:
             self._show_error(
                 f"Motor ID {dxl_id} não foi detetado. Verifica ligação e ID."
             )
             return
-        if before is None:
-            self._show_error("Faltam leituras estáveis da câmara.")
-            return
-        if abs(state["velocity_deg_s"]) > 1.0:
-            self._show_error("Espera que o motor pare antes do teste.")
-            return
 
-        current = float(state["position_deg"])
         minimum, maximum = self.motor_limits[dxl_id]
-        test_delta = AXIS_TEST_STEP_DEG
-        target = current + test_delta
-        raw_target = state["encoder_deg"] + test_delta
+        step = float(self.manual_step_spin.value())
+        base = self.manual_targets.get(dxl_id)
+        if base is None or state.get("torque") is not True:
+            base = float(state["position_deg"])
+        base = max(minimum, min(maximum, base))
+        target = base + direction * step
+        target = max(minimum, min(maximum, target))
+        if abs(target - base) < 1e-6:
+            self.tracking_status.setText(
+                f"ID {dxl_id}: limite atingido "
+                f"({minimum:+.1f}° a {maximum:+.1f}°)."
+            )
+            return
+        raw_target = state["encoder_deg"] + (target - state["position_deg"])
         raw_max = 180.0 - 360.0 / 4096.0
-        if target > maximum or not -180.0 <= raw_target <= raw_max:
-            test_delta = -AXIS_TEST_STEP_DEG
-            target = current + test_delta
-            raw_target = state["encoder_deg"] - AXIS_TEST_STEP_DEG
-        if target < minimum or not -180.0 <= raw_target <= raw_max:
+        if not -180.0 <= raw_target <= raw_max:
             self._show_error(
-                f"ID {dxl_id}: não há margem segura para o movimento de teste."
+                f"ID {dxl_id}: o alvo excede o intervalo de uma volta do motor."
             )
             return
 
-        answer = QMessageBox.warning(
-            self,
-            "Teste de eixo",
-            f"O motor ID {dxl_id} vai mover-se cerca de {test_delta:+.0f}°. "
-            "Os outros motores mantêm a posição; a câmara mede o deslocamento e "
-            "o programa regressa à posição inicial. "
-            "Apoia o braço e mantém as mãos afastadas. Continuar?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        state = self.motor_states.get(dxl_id)
-        before = self.face_samples.average(window_s=0.5, min_count=4)
-        if (
-            state is None
-            or before is None
-            or not self.face_samples.is_stable()
-            or abs(state["velocity_deg_s"]) > 1.0
-        ):
-            self._show_error(
-                "O rosto ou o motor deixou de estar estável; inicia o teste novamente."
-            )
-            return
-        current = float(state["position_deg"])
-        target = current + test_delta
-        raw_target = state["encoder_deg"] + test_delta
-        if (
-            not minimum <= target <= maximum
-            or not -180.0 <= raw_target <= raw_max
-        ):
-            self._show_error(
-                "A posição mudou durante a confirmação; o movimento de teste foi cancelado."
-            )
-            return
-        hold_targets = {}
-        for other_id, other_state in self.motor_states.items():
-            if other_id == dxl_id:
-                continue
-            other_position = float(other_state["position_deg"])
-            other_minimum, other_maximum = self.motor_limits[other_id]
-            if not other_minimum <= other_position <= other_maximum:
-                self._show_error(
-                    f"ID {other_id} está fora dos limites; não é seguro testar "
-                    "outro eixo."
-                )
-                return
-            hold_targets[other_id] = other_position
-
-        self.axis_test_result = None
-        self.axis_test_state = {
-            "phase": "out",
-            "motor_id": dxl_id,
-            "start_position_deg": current,
-            "target_position_deg": target,
-            "delta_deg": test_delta,
-            "features_before": before,
-            "camera_source": self.camera_source.text().strip(),
-            "model_path": self.model_path.text().strip(),
-        }
-        self.axis_test_status.setText(
-            f"ID {dxl_id} em teste. Espera que o motor e o rosto estabilizem."
-        )
-        for other_id, position in hold_targets.items():
-            self.move_requested.emit(other_id, position)
+        self.manual_targets[dxl_id] = target
         self.move_requested.emit(dxl_id, target)
-        self._refresh_action_buttons()
-
-    @Slot()
-    def _complete_axis_test(self) -> None:
-        test = self.axis_test_state
-        if test is None or test.get("phase") != "out":
-            return
-        if not self._axis_test_ready():
-            self._show_error("Espera que o motor pare e a deteção estabilize.")
-            return
-        after = self.face_samples.average(window_s=0.5, min_count=4)
-        if after is None:
-            self._show_error("Ainda não há amostras estáveis do rosto.")
-            return
-
-        response_x = (
-            after[0] - test["features_before"][0]
-        ) / test["delta_deg"]
-        response_y = (
-            after[1] - test["features_before"][1]
-        ) / test["delta_deg"]
-        suggested_axis = classify_axis_response(response_x, response_y)
-        if suggested_axis == "pan":
-            explanation = "resposta predominantemente horizontal"
-        elif suggested_axis == "tilt":
-            explanation = "resposta predominantemente vertical"
-        else:
-            explanation = "resposta fraca ou mista; escolhe o eixo manualmente"
-
-        motor_id = test["motor_id"]
-        self.axis_test_result = {
-            "motor_id": motor_id,
-            "response_x_per_degree": response_x,
-            "response_y_per_degree": response_y,
-            "suggested_axis": suggested_axis,
-            "camera_source": test["camera_source"],
-            "model_path": test["model_path"],
-        }
-        self.axis_test_state = {
-            "phase": "return",
-            "motor_id": motor_id,
-            "target_position_deg": test["start_position_deg"],
-            "start_position_deg": test["start_position_deg"],
-        }
-        self.move_requested.emit(motor_id, test["start_position_deg"])
-        if suggested_axis is not None:
-            self.detected_axis_combo.setCurrentIndex(
-                self.detected_axis_combo.findData(suggested_axis)
-            )
-        self.axis_test_status.setText(
-            f"ID {motor_id}: {explanation} "
-            f"(ΔX {response_x:+.4f}/°; ΔY {response_y:+.4f}/°). "
-            "Confirma ou escolhe o eixo."
+        self.tracking_status.setText(
+            f"ID {dxl_id}: alvo {target:+.1f}° relativo ao zero "
+            f"(passo {step:.1f}°)."
         )
-        self._refresh_action_buttons()
 
     @Slot()
-    def _cancel_axis_test(self) -> None:
-        test = self.axis_test_state
-        if test is None:
+    def _assign_manual_axis(self) -> None:
+        if self.follow_active:
+            self._show_error("Para a centragem antes de alterar a atribuição.")
             return
-        if self.motor_connected:
-            self.axis_test_result = None
-            test["phase"] = "return"
-            test["target_position_deg"] = test["start_position_deg"]
-            self.move_requested.emit(
-                test["motor_id"], test["start_position_deg"]
+        if not self.motor_connected:
+            self._show_error("Liga os motores antes de atribuir Pan/Tilt.")
+            return
+        motor_id = int(self.assign_motor_combo.currentData())
+        axis = str(self.assign_axis_combo.currentData())
+        direction = int(self.assign_direction_combo.currentData())
+        if motor_id not in self.motor_states:
+            self._show_error(
+                f"Motor ID {motor_id} não foi detetado. Verifica ligação e ID."
             )
-            self.axis_test_status.setText("Teste cancelado; a regressar à posição inicial.")
-        else:
-            self.axis_test_state = None
-            self.axis_test_result = None
-            self.axis_test_status.setText("Teste cancelado.")
-        self._refresh_action_buttons()
-
-    @Slot()
-    def _assign_tested_axis(self) -> None:
-        result = self.axis_test_result
-        if result is None:
             return
-        if (
-            result["camera_source"] != self.camera_source.text().strip()
-            or result["model_path"] != self.model_path.text().strip()
-        ):
-            self.axis_test_result = None
-            self.axis_test_status.setText(
-                "A câmara mudou durante o teste; repete a identificação."
-            )
-            self._refresh_action_buttons()
-            return
-        axis = str(self.detected_axis_combo.currentData())
-        motor_id = result["motor_id"]
         other_axis = "tilt" if axis == "pan" else "pan"
         if self.face_tracking[f"{other_axis}_motor_id"] == motor_id:
-            self._show_error("Pan e Tilt têm de usar motores diferentes.")
-            return
-        response = result[f"response_{'x' if axis == 'pan' else 'y'}_per_degree"]
-        if abs(response) < AXIS_TEST_MIN_SHIFT / AXIS_TEST_STEP_DEG:
             self._show_error(
-                f"ID {motor_id} não move a imagem suficientemente no eixo "
-                f"{axis.upper()}; escolhe outro motor ou repete o teste."
+                f"O motor ID {motor_id} já está atribuído a {other_axis.upper()}. "
+                "Escolhe outro motor para este eixo."
             )
             return
-        camera_setup = {
-            "camera_source": self.camera_source.text().strip(),
-            "model_path": self.model_path.text().strip(),
-        }
-        if (
-            self.face_tracking.get("camera_source") is not None
-            and (
-                self.face_tracking.get("camera_source")
-                != camera_setup["camera_source"]
-                or self.face_tracking.get("model_path")
-                != camera_setup["model_path"]
+        camera_source = self.camera_source.text().strip()
+        model_path = self.model_path.text().strip()
+        if not camera_source or not model_path:
+            self._show_error(
+                "Define a origem da câmara e o modelo antes de guardar a atribuição."
             )
-        ):
-            self.face_tracking = dict(DEFAULT_FACE_TRACKING)
+            return
+
         self.face_tracking[f"{axis}_motor_id"] = motor_id
-        self.face_tracking[f"{axis}_response_per_degree"] = response
-        self.face_tracking.update(camera_setup)
+        self.face_tracking[f"{axis}_direction"] = direction
+        self.face_tracking["camera_source"] = camera_source
+        self.face_tracking["model_path"] = model_path
         self.config["face_tracking_2d"] = dict(self.face_tracking)
         self._save_config()
-        self.axis_test_result = None
-        self.axis_test_status.setText(
-            f"Motor ID {motor_id} guardado como {axis.upper()}."
-        )
         self._refresh_tracking_assignments()
         self._refresh_action_buttons()
+        self.tracking_status.setText(
+            f"Motor ID {motor_id} guardado como {axis.upper()}. "
+            f"Sentido: {self.assign_direction_combo.currentText().lower()}."
+        )
 
     def _refresh_action_buttons(self) -> None:
         camera_ready = self._camera_is_running()
-        face_stable = self.face_samples.is_stable()
-        if (
-            self.axis_test_state is not None
-            and self.axis_test_state.get("phase") == "return"
-            and self._axis_test_motor_at_target()
-        ):
-            self.axis_test_state = None
-            if self.axis_test_result is None:
-                self.axis_test_status.setText(
-                    "Teste cancelado; motor regressou à posição inicial."
-                )
-            else:
-                self.axis_test_status.setText(
-                    "Motor regressou à posição inicial. Confirma a atribuição do eixo."
-                )
-        test_pending = self.axis_test_state is not None
-        can_configure = not self.follow_active and not test_pending
-        test_result_matches_setup = (
-            self.axis_test_result is not None
-            and self.axis_test_result["camera_source"]
-            == self.camera_source.text().strip()
-            and self.axis_test_result["model_path"]
-            == self.model_path.text().strip()
-        )
-        self.axis_test_motor_combo.setEnabled(
-            can_configure and self.axis_test_result is None
-        )
-        self.axis_test_button.setEnabled(
-            can_configure and self.axis_test_result is None
-            and self.motor_connected and camera_ready and face_stable
-        )
-        self.axis_test_result_button.setEnabled(
-            test_pending
-            and self.axis_test_state.get("phase") == "out"
-            and self._axis_test_ready()
-        )
-        self.axis_test_cancel_button.setEnabled(
-            test_pending and self.axis_test_state.get("phase") == "out"
-        )
-        self.detected_axis_combo.setEnabled(
-            can_configure and test_result_matches_setup
-        )
-        self.assign_axis_button.setEnabled(
-            can_configure and test_result_matches_setup
-        )
-        if self.axis_test_result is not None and not test_result_matches_setup:
-            self.axis_test_status.setText(
-                "A câmara mudou; repete o teste antes de atribuir este motor."
+        can_configure = not self.follow_active
+        for dxl_id, (minus_button, plus_button) in self.motor_jog_buttons.items():
+            enabled = (
+                can_configure
+                and self.motor_connected
+                and dxl_id in self.motor_states
             )
-        if test_pending:
-            if self.axis_test_state.get("phase") == "return":
-                self.axis_test_status.setText(
-                    "A regressar à posição inicial; aguarda antes de continuar."
-                )
-            else:
-                self.axis_test_status.setText(
-                    "Movimento concluído e rosto estável. Clica em «Registar resposta»."
-                    if self._axis_test_ready()
-                    else "Teste em curso: espera que o motor e o rosto estabilizem."
-                )
+            minus_button.setEnabled(enabled)
+            plus_button.setEnabled(enabled)
+
+        selected_motor = (
+            int(self.assign_motor_combo.currentData())
+            if self.assign_motor_combo.count()
+            else None
+        )
+        self.assign_motor_combo.setEnabled(can_configure)
+        self.assign_axis_combo.setEnabled(can_configure)
+        self.assign_direction_combo.setEnabled(can_configure)
+        self.assign_axis_button.setEnabled(
+            can_configure
+            and self.motor_connected
+            and selected_motor in self.motor_states
+        )
         self.follow_button.setText(
             "Parar centragem" if self.follow_active else "Iniciar centragem"
         )
@@ -1481,6 +1415,8 @@ class RobotWindow(QMainWindow):
             and self.face_tracking["tilt_motor_id"] is not None
             and self.face_tracking["pan_motor_id"]
             != self.face_tracking["tilt_motor_id"]
+            and self.face_tracking["pan_motor_id"] in self.motor_states
+            and self.face_tracking["tilt_motor_id"] in self.motor_states
             and self.face_tracking.get("camera_source")
             == self.camera_source.text().strip()
             and self.face_tracking.get("model_path")
@@ -1489,9 +1425,11 @@ class RobotWindow(QMainWindow):
         self.follow_button.setEnabled(
             self.follow_active
             or (
-                self.motor_connected and camera_ready and face_stable
-                and tracking_ready and not test_pending
-                and self.axis_test_result is None
+                self.motor_connected
+                and camera_ready
+                and tracking_ready
+                and self.face_samples.average(window_s=0.25, min_count=3)
+                is not None
             )
         )
 
@@ -1511,7 +1449,7 @@ class RobotWindow(QMainWindow):
         pan_id = self.face_tracking["pan_motor_id"]
         tilt_id = self.face_tracking["tilt_motor_id"]
         if pan_id is None or tilt_id is None or pan_id == tilt_id:
-            self._show_error("Identifica motores distintos para Pan e Tilt.")
+            self._show_error("Atribui motores distintos a Pan e Tilt.")
             return
         if (
             self.face_tracking.get("camera_source")
@@ -1519,12 +1457,12 @@ class RobotWindow(QMainWindow):
             or self.face_tracking.get("model_path")
             != self.model_path.text().strip()
         ):
-            self._show_error("A câmara mudou; volta a identificar Pan/Tilt.")
+            self._show_error("A câmara mudou; volta a atribuir Pan/Tilt.")
             return
         if pan_id not in self.motor_states or tilt_id not in self.motor_states:
             self._show_error(
                 "Um motor Pan/Tilt configurado não foi detetado ao ligar. "
-                "Volta a identificar os eixos."
+                "Volta a atribuir os eixos."
             )
             return
         if self.face_samples.average(window_s=0.25, min_count=3) is None:
@@ -1563,7 +1501,7 @@ class RobotWindow(QMainWindow):
             self.move_requested.emit(dxl_id, position)
         self.follow_active = True
         self.follow_timer.start()
-        self.axis_test_status.setText(
+        self.tracking_status.setText(
             f"Centragem ativa: Pan ID {pan_id}, Tilt ID {tilt_id}; "
             "os outros motores mantêm a posição."
         )
@@ -1578,10 +1516,11 @@ class RobotWindow(QMainWindow):
             return
         error = self.face_samples.average(window_s=0.25, min_count=3)
         if error is None:
-            self.axis_test_status.setText(
+            self.tracking_status.setText(
                 "Rosto perdido: motores Pan/Tilt mantêm a última posição."
             )
             return
+        step = float(self.follow_step_spin.value())
         axes = (
             ("pan", error[0]),
             ("tilt", error[1]),
@@ -1590,18 +1529,16 @@ class RobotWindow(QMainWindow):
             if abs(axis_error) < FOLLOW_DEADBAND:
                 continue
             dxl_id = self.face_tracking[f"{axis}_motor_id"]
-            response = self.face_tracking[f"{axis}_response_per_degree"]
-            if dxl_id is None or response is None or abs(response) < 1e-8:
+            direction = int(self.face_tracking[f"{axis}_direction"])
+            if dxl_id is None or direction not in (-1, 1):
                 self._stop_follow()
-                self._show_error(f"Calibração do eixo {axis.upper()} inválida.")
+                self._show_error(f"Atribuição do eixo {axis.upper()} inválida.")
                 return
-            max_step = FOLLOW_MAX_STEP_DEG
-            requested_delta = -FOLLOW_GAIN * axis_error / response
-            delta = max(-max_step, min(max_step, requested_delta))
+            delta = direction * math.copysign(step, axis_error)
             target = self.follow_targets[dxl_id] + delta
             minimum, maximum = self.motor_limits[dxl_id]
             target = max(minimum, min(maximum, target))
-            if abs(target - self.follow_targets[dxl_id]) < 0.03:
+            if abs(target - self.follow_targets[dxl_id]) < 0.01:
                 continue
             self.follow_targets[dxl_id] = target
             self.move_requested.emit(dxl_id, target)
@@ -1610,16 +1547,22 @@ class RobotWindow(QMainWindow):
         was_active = self.follow_active
         self.follow_timer.stop()
         self.follow_active = False
+        if was_active and self.follow_targets:
+            self.manual_targets = {
+                dxl_id: float(state["position_deg"])
+                for dxl_id, state in self.motor_states.items()
+            }
+            self.manual_targets.update(self.follow_targets)
         if was_active:
-            self.axis_test_status.setText(
+            self.tracking_status.setText(
                 "Centragem parada; motores mantêm a última posição."
             )
         self._refresh_action_buttons()
 
     @Slot()
     def _toggle_motor_connection(self) -> None:
-        if self.follow_active or self.axis_test_state is not None:
-            self._show_error("Para seguimento/teste antes de desligar os motores.")
+        if self.follow_active:
+            self._show_error("Para a centragem antes de desligar os motores.")
             return
         if self.motor_connected:
             answer = QMessageBox.warning(
@@ -1654,8 +1597,7 @@ class RobotWindow(QMainWindow):
         )
         if not connected:
             self._stop_follow()
-            self.axis_test_state = None
-            self.axis_test_result = None
+            self.manual_targets.clear()
         self._refresh_action_buttons()
 
     @Slot(object)
@@ -1664,6 +1606,12 @@ class RobotWindow(QMainWindow):
         if states:
             ids = ", ".join(map(str, sorted(states)))
             self.motor_connection_label.setText(f"Motores detetados: {ids}")
+        self.manual_targets = {
+            dxl_id: self.manual_targets.get(
+                dxl_id, float(state["position_deg"])
+            )
+            for dxl_id, state in states.items()
+        }
         for dxl_id, state in states.items():
             torque = (
                 "torque ligado" if state["torque"] is True else
@@ -1689,8 +1637,6 @@ class RobotWindow(QMainWindow):
     @Slot()
     def _toggle_camera(self) -> None:
         if self.camera_worker is not None and self.camera_worker.isRunning():
-            if self.axis_test_state is not None:
-                self._cancel_axis_test()
             if self.follow_active:
                 self._stop_follow()
             self.camera_worker.requestInterruption()
@@ -1745,8 +1691,6 @@ class RobotWindow(QMainWindow):
         self.status_label.setStyleSheet("color:#b00020;")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.axis_test_state is not None:
-            self._cancel_axis_test()
         if self.follow_active:
             self._stop_follow()
 

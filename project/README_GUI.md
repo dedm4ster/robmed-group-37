@@ -45,34 +45,41 @@ motores estão assumidos como `1, 2, 3, 4`.
 
 ## Configuração e centragem
 
-As opções da câmara, do barramento e a atribuição Pan/Tilt são guardadas em
-`robot_config.json`, junto à aplicação.
+As opções da câmara, do barramento, o passo manual e a atribuição Pan/Tilt são
+guardadas em `robot_config.json`, junto à aplicação.
 
 Use **Exportar configuração…** para guardar uma cópia JSON e
 **Importar configuração…** para carregar uma. A importação só está disponível
-com motores e câmara desligados.
+com motores e câmara desligados e com a centragem parada.
 
 O caminho predefinido do modelo é `face_landmarker.task`. Se o ficheiro não
 existir, a aplicação tenta descarregá-lo automaticamente quando a câmara é
 iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.
 
-1. Ligue os motores e a câmara e mantenha o rosto visível e imóvel.
-2. Selecione um ID e clique **Testar motor**. A aplicação pede confirmação,
-   move esse motor cerca de 4° dentro dos limites, mede o deslocamento dos olhos
-   e regressa à posição inicial.
-3. Aguarde a estabilização e clique **Registar resposta**. A aplicação sugere
-   Pan (horizontal) ou Tilt (vertical); confirme ou escolha o outro eixo.
-4. Repita com outro ID para o segundo eixo. Pan e Tilt têm de ser motores distintos.
-5. Clique **Iniciar centragem**. Só esses dois motores se movem; os restantes
-    mantêm a posição. Se o rosto desaparecer, Pan e Tilt param na última posição.
+1. Ligue os motores e a câmara e mantenha o rosto visível.
+2. Ajuste o **Passo manual** (por exemplo 2°).
+3. Use os botões **−** e **+** de cada motor para experimentar o movimento.
+   Observe qual motor move o rosto na horizontal e qual o move na vertical.
+4. Escolha o motor, o eixo **Pan** ou **Tilt** e o sentido observado ao clicar
+   em **+**. Clique **Guardar atribuição**.
+5. Repita para o outro eixo. Pan e Tilt têm de ser motores distintos.
+6. Ajuste o **Passo seguimento** (por exemplo 0,25°) e clique
+   **Iniciar centragem**. Só os motores Pan e Tilt se movem; os restantes
+   mantêm a posição. Se o rosto desaparecer, Pan e Tilt param na última posição.
+
+O sentido escolhido indica para onde o rosto se move na imagem quando o ângulo
+aumenta. Se a atribuição ficar invertida, basta voltar a guardar o mesmo motor
+com o sentido contrário.
 
 O programa procura IDs 1–4 e continua com os que responderem; IDs sem resposta
 ficam indicados no estado do barramento e não podem ser atribuídos a um eixo.
 
 O seguimento usa o ponto médio dos olhos (landmarks 33 e 263), com alvo em
 50% da largura e 42% da altura, como na notebook V3.1. Não controla distância,
-tamanho da face nem o eixo Z. Os limites de movimento por motor continuam ativos.
-Se mudares a origem da câmara ou o modelo, repete os testes Pan/Tilt.
+tamanho da face nem o eixo Z. O controlo usa passos fixos, sem calibração
+automática da resposta por grau. Os limites de movimento por motor continuam
+ativos. Se mudares a origem da câmara ou o modelo, volta a confirmar a
+atribuição Pan/Tilt.
 
 ## Controlos e avisos
 
