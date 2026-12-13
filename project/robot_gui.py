@@ -55,6 +55,7 @@ MODEL_URL = (
 )
 MOTOR_IDS = (1, 2, 3, 4)
 SOFT_LIMIT_DEG = 30.0
+MAX_RELATIVE_LIMIT_DEG = 180.0
 PROFILE_VELOCITY = 10
 PROFILE_ACCELERATION = 5
 CALIBRATION_MIN_DELTA_DEG = 4.0
@@ -67,6 +68,43 @@ FOLLOW_MAX_STEP_DEG = 0.4
 CALIBRATION_POSE_TOLERANCE_DEG = 3.0
 TARGET_EYE_SEPARATION_FRAC = 0.20
 
+DEFAULT_MOTOR_LIMITS = {
+    dxl_id: (-SOFT_LIMIT_DEG, SOFT_LIMIT_DEG) for dxl_id in MOTOR_IDS
+}
+
+
+def normalize_motor_limits(configured) -> dict[int, tuple[float, float]]:
+    """Load per-motor soft limits, falling back safely for invalid entries."""
+    limits = dict(DEFAULT_MOTOR_LIMITS)
+    if not isinstance(configured, dict):
+        return limits
+    for dxl_id in MOTOR_IDS:
+        entry = configured.get(str(dxl_id), configured.get(dxl_id))
+        if not isinstance(entry, dict):
+            continue
+        try:
+            minimum = float(entry["min_deg"])
+            maximum = float(entry["max_deg"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (
+            math.isfinite(minimum)
+            and math.isfinite(maximum)
+            and -MAX_RELATIVE_LIMIT_DEG <= minimum < maximum <= MAX_RELATIVE_LIMIT_DEG
+        ):
+            limits[dxl_id] = (minimum, maximum)
+    return limits
+
+
+def serialize_motor_limits(
+    limits: dict[int, tuple[float, float]]
+) -> dict[str, dict[str, float]]:
+    return {
+        str(dxl_id): {"min_deg": minimum, "max_deg": maximum}
+        for dxl_id, (minimum, maximum) in limits.items()
+    }
+
+
 DEFAULT_CONFIG = {
     "version": 1,
     "camera_source": "http://10.251.0.193:81/stream",
@@ -74,6 +112,7 @@ DEFAULT_CONFIG = {
     "serial_port": "COM4" if os.name == "nt" else "/dev/ttyUSB0",
     "baud": 1_000_000,
     "manual_step_deg": 2.0,
+    "motor_limits": serialize_motor_limits(DEFAULT_MOTOR_LIMITS),
     "calibration": None,
     "manual_calibration": {
         "columns": {},
@@ -344,10 +383,13 @@ class MotorWorker(QObject):
     states_ready = Signal(object)
     finished = Signal()
 
-    def __init__(self):
+    def __init__(self, motor_limits=None):
         super().__init__()
         self.bus = None
         self.ids = MOTOR_IDS
+        self.motor_limits = normalize_motor_limits(
+            serialize_motor_limits(motor_limits or DEFAULT_MOTOR_LIMITS)
+        )
         self.models: dict[int, int] = {}
         self.zero_positions: dict[int, float] = {}
         self.latest_positions: dict[int, float] = {}
@@ -355,6 +397,10 @@ class MotorWorker(QObject):
         self.poll_count = 0
         self.status_cache: dict[int, tuple[bool | None, int | None]] = {}
         self.prepared: set[int] = set()
+
+    @Slot(object)
+    def set_motor_limits(self, motor_limits) -> None:
+        self.motor_limits = normalize_motor_limits(motor_limits)
 
     @Slot(str, int)
     def connect_bus(self, port_name: str, baud: int) -> None:
@@ -463,9 +509,14 @@ class MotorWorker(QObject):
         if dxl_id not in self.ids:
             self.error_occurred.emit(f"ID de motor inválido: {dxl_id}")
             return
-        if not math.isfinite(relative_degrees) or abs(relative_degrees) > SOFT_LIMIT_DEG:
+        minimum, maximum = self.motor_limits[dxl_id]
+        if (
+            not math.isfinite(relative_degrees)
+            or not minimum <= relative_degrees <= maximum
+        ):
             self.error_occurred.emit(
-                f"Alvo fora do limite inicial de ±{SOFT_LIMIT_DEG:.0f}° relativo ao zero atual."
+                f"ID {dxl_id}: alvo fora dos limites configurados "
+                f"({minimum:+.1f}° a {maximum:+.1f}° relativo ao zero)."
             )
             return
 
@@ -571,16 +622,34 @@ class MotorWorker(QObject):
 class MotorPanel(QGroupBox):
     move_requested = Signal(int, float)
     torque_off_requested = Signal(int)
+    limits_changed = Signal(int, float, float)
 
-    def __init__(self, dxl_id: int, step_control: QDoubleSpinBox, parent=None):
+    def __init__(
+        self,
+        dxl_id: int,
+        step_control: QDoubleSpinBox,
+        limits: tuple[float, float] = (-SOFT_LIMIT_DEG, SOFT_LIMIT_DEG),
+        parent=None,
+    ):
         super().__init__(f"Motor ID {dxl_id}", parent)
         self.dxl_id = dxl_id
         self.step_control = step_control
+        self._updating_limits = False
         self.target = QDoubleSpinBox()
-        self.target.setRange(-SOFT_LIMIT_DEG, SOFT_LIMIT_DEG)
+        self.target.setRange(*limits)
         self.target.setDecimals(1)
         self.target.setSingleStep(1.0)
         self.target.setSuffix("°")
+        self.minimum_limit = QDoubleSpinBox()
+        self.maximum_limit = QDoubleSpinBox()
+        for control in (self.minimum_limit, self.maximum_limit):
+            control.setRange(-MAX_RELATIVE_LIMIT_DEG, MAX_RELATIVE_LIMIT_DEG)
+            control.setDecimals(1)
+            control.setSingleStep(1.0)
+            control.setSuffix("°")
+        self.set_limits(*limits)
+        self.minimum_limit.editingFinished.connect(self._publish_limits)
+        self.maximum_limit.editingFinished.connect(self._publish_limits)
 
         self.model_label = QLabel("Modelo: —")
         self.position_label = QLabel("Posição relativa: —")
@@ -625,6 +694,13 @@ class MotorPanel(QGroupBox):
         target_row.addWidget(move_target)
         layout.addLayout(target_row)
 
+        limits_row = QHBoxLayout()
+        limits_row.addWidget(QLabel("Limites relativos ao zero — mín.:"))
+        limits_row.addWidget(self.minimum_limit)
+        limits_row.addWidget(QLabel("máx.:"))
+        limits_row.addWidget(self.maximum_limit)
+        layout.addLayout(limits_row)
+
         jog_row = QHBoxLayout()
         jog_row.addWidget(move_minus)
         jog_row.addWidget(move_plus)
@@ -633,9 +709,31 @@ class MotorPanel(QGroupBox):
 
     def _jog(self, direction: int) -> None:
         target = self.target.value() + direction * self.step_control.value()
-        target = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, target))
+        target = max(self.minimum_limit.value(), min(self.maximum_limit.value(), target))
         self.target.setValue(target)
         self.move_requested.emit(self.dxl_id, target)
+
+    def set_limits(self, minimum: float, maximum: float) -> None:
+        self._updating_limits = True
+        try:
+            self.minimum_limit.setValue(minimum)
+            self.maximum_limit.setValue(maximum)
+            self.target.setRange(minimum, maximum)
+        finally:
+            self._updating_limits = False
+
+    def set_limits_enabled(self, enabled: bool) -> None:
+        self.minimum_limit.setEnabled(enabled)
+        self.maximum_limit.setEnabled(enabled)
+
+    def _publish_limits(self) -> None:
+        if self._updating_limits:
+            return
+        self.limits_changed.emit(
+            self.dxl_id,
+            self.minimum_limit.value(),
+            self.maximum_limit.value(),
+        )
 
     def update_state(self, state: dict) -> None:
         self.model_label.setText(f"Modelo: {state['model']}")
@@ -668,6 +766,7 @@ class RobotWindow(QMainWindow):
     connect_requested = Signal(str, int)
     disconnect_requested = Signal()
     move_requested = Signal(int, float)
+    motor_limits_changed = Signal(object)
     zero_requested = Signal()
     torque_off_requested = Signal(int)
     shutdown_requested = Signal()
@@ -678,6 +777,8 @@ class RobotWindow(QMainWindow):
         self.resize(1400, 900)
         self.config_store = ConfigStore()
         self.config = self.config_store.data
+        self.motor_limits = normalize_motor_limits(self.config.get("motor_limits"))
+        self.config["motor_limits"] = serialize_motor_limits(self.motor_limits)
         self.camera_worker = None
         self.motor_connected = False
         self.motor_states = {}
@@ -708,11 +809,12 @@ class RobotWindow(QMainWindow):
         self.follow_timer.timeout.connect(self._follow_tick)
 
         self.motor_thread = QThread(self)
-        self.motor_worker = MotorWorker()
+        self.motor_worker = MotorWorker(self.motor_limits)
         self.motor_worker.moveToThread(self.motor_thread)
         self.connect_requested.connect(self.motor_worker.connect_bus)
         self.disconnect_requested.connect(self.motor_worker.disconnect_bus)
         self.move_requested.connect(self.motor_worker.move_motor)
+        self.motor_limits_changed.connect(self.motor_worker.set_motor_limits)
         self.zero_requested.connect(self.motor_worker.zero_all)
         self.torque_off_requested.connect(self.motor_worker.torque_off_motor)
         self.shutdown_requested.connect(self.motor_worker.shutdown)
@@ -898,8 +1000,9 @@ class RobotWindow(QMainWindow):
         motor_layout = QVBoxLayout(motor_container)
         self.motor_panels = {}
         for dxl_id in MOTOR_IDS:
-            panel = MotorPanel(dxl_id, self.step_control)
+            panel = MotorPanel(dxl_id, self.step_control, self.motor_limits[dxl_id])
             panel.move_requested.connect(self._manual_move)
+            panel.limits_changed.connect(self._update_motor_limits)
             panel.torque_off_requested.connect(self._confirm_torque_off)
             motor_layout.addWidget(panel)
             self.motor_panels[dxl_id] = panel
@@ -962,6 +1065,7 @@ class RobotWindow(QMainWindow):
             serial_port=self.port_combo.currentText().strip(),
             baud=int(self.baud_combo.currentData()),
             manual_step_deg=float(self.step_control.value()),
+            motor_limits=serialize_motor_limits(self.motor_limits),
         )
         try:
             self.config_store.save()
@@ -1020,6 +1124,32 @@ class RobotWindow(QMainWindow):
             "setup": self.manual_calibration_setup,
         }
 
+    def _update_motor_limits(
+        self, dxl_id: int, minimum: float, maximum: float
+    ) -> None:
+        panel = self.motor_panels[dxl_id]
+        if self.follow_active or self.manual_calibration_start is not None:
+            panel.set_limits(*self.motor_limits[dxl_id])
+            self._show_error("Pare seguimento/captura antes de alterar os limites.")
+            return
+        if (
+            not math.isfinite(minimum)
+            or not math.isfinite(maximum)
+            or not -MAX_RELATIVE_LIMIT_DEG <= minimum < maximum <= MAX_RELATIVE_LIMIT_DEG
+        ):
+            panel.set_limits(*self.motor_limits[dxl_id])
+            self._show_error(
+                f"Limites inválidos para o motor {dxl_id}; usa valores entre "
+                f"±{MAX_RELATIVE_LIMIT_DEG:.0f}° e mínimo inferior ao máximo."
+            )
+            return
+
+        self.motor_limits[dxl_id] = (minimum, maximum)
+        self.config["motor_limits"] = serialize_motor_limits(self.motor_limits)
+        self.motor_limits_changed.emit(self.config["motor_limits"])
+        panel.set_limits(minimum, maximum)
+        self._save_config()
+
     def _refresh_action_buttons(self) -> None:
         camera_ready = self._camera_is_running()
         face_stable = self.face_samples.is_stable()
@@ -1042,6 +1172,8 @@ class RobotWindow(QMainWindow):
         for controls in self.calibration_coefficient_controls.values():
             for control in controls:
                 control.setEnabled(not sample_pending and not self.follow_active)
+        for panel in self.motor_panels.values():
+            panel.set_limits_enabled(not sample_pending and not self.follow_active)
         self.follow_button.setText(
             "Parar seguimento" if self.follow_active else "Iniciar seguimento"
         )
@@ -1410,6 +1542,20 @@ class RobotWindow(QMainWindow):
         if self.face_samples.latest() is None:
             self._show_error("O rosto não está visível; o seguimento não foi iniciado.")
             return
+        outside_limits = [
+            dxl_id
+            for dxl_id in MOTOR_IDS
+            if not self.motor_limits[dxl_id][0]
+            <= float(self.motor_states[dxl_id]["position_deg"])
+            <= self.motor_limits[dxl_id][1]
+        ]
+        if outside_limits:
+            ids = ", ".join(map(str, outside_limits))
+            self._show_error(
+                f"Move manualmente os motores ID {ids} para dentro dos respetivos "
+                "limites antes de iniciar o seguimento."
+            )
+            return
         answer = QMessageBox.warning(
             self,
             "Seguimento automático XYZ",
@@ -1469,7 +1615,8 @@ class RobotWindow(QMainWindow):
                 min(FOLLOW_MAX_STEP_DEG, math.degrees(command[index])),
             )
             target = self.follow_targets[dxl_id] + delta
-            target = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, target))
+            minimum, maximum = self.motor_limits[dxl_id]
+            target = max(minimum, min(maximum, target))
             if abs(target - self.follow_targets[dxl_id]) < 0.03:
                 continue
             self.follow_targets[dxl_id] = target

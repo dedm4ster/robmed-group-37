@@ -80,8 +80,12 @@ distância do rosto; se estas condições ou a porta/modelo mudarem, calibre nov
 
 - O zero temporário de cada junta é a posição lida ao ligar; pode redefini-lo
   com **Definir zero na pose atual**. Redefinir os zeros invalida a calibração.
-- O limite inicial de movimento é ±30° relativo ao zero e o passo manual começa
-  em 2°. Estes valores não substituem limites mecânicos.
+- Os limites mínimo/máximo são configuráveis por motor, relativos ao zero, e
+  começam em ±30°. O intervalo configurável é limitado a ±180°; o passo manual
+  começa em 2°. Estes limites de software não substituem limites mecânicos.
+- O controlador continua a rejeitar alvos fora do intervalo de posição de uma
+  volta do motor. Confirme os limites mecânicos reais antes de alargar os limites
+  configuráveis.
 - A calibração não move os motores automaticamente: o operador usa os controlos
   manuais e regista as medições.
 - O seguimento automático controla três motores; o quarto mantém a pose.
