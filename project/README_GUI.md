@@ -49,6 +49,12 @@ As opções de câmara, caminho do modelo, porta, baud rate, passo manual e dado
 de calibração manual são guardados automaticamente em `robot_config.json`,
 junto à aplicação.
 
+Use **Exportar configuração…** para guardar uma cópia JSON noutro local e
+**Importar configuração…** para carregar uma cópia. A importação valida o ficheiro,
+substitui a configuração local e só está disponível com os motores e a câmara
+desligados. A calibração importada só fica ativa depois de validar a pose ao ligar
+os motores.
+
 O caminho predefinido do modelo é `face_landmarker.task`. Se o ficheiro não
 existir, a aplicação tenta descarregá-lo automaticamente quando a câmara é
 iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.

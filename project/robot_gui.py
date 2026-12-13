@@ -1012,8 +1012,17 @@ class RobotWindow(QMainWindow):
         content.addWidget(right, 2)
         root.addLayout(content, 1)
 
-        self.config_label = QLabel(f"Configuração automática: {CONFIG_PATH.name}")
-        root.addWidget(self.config_label)
+        config_row = QHBoxLayout()
+        self.config_label = QLabel(f"Configuração local: {CONFIG_PATH}")
+        self.config_label.setWordWrap(True)
+        self.export_config_button = QPushButton("Exportar configuração…")
+        self.export_config_button.clicked.connect(self._export_config)
+        self.import_config_button = QPushButton("Importar configuração…")
+        self.import_config_button.clicked.connect(self._import_config)
+        config_row.addWidget(self.config_label, 1)
+        config_row.addWidget(self.export_config_button)
+        config_row.addWidget(self.import_config_button)
+        root.addLayout(config_row)
         self.status_label = QLabel("Pronto")
         root.addWidget(self.status_label)
         self.setCentralWidget(central)
@@ -1022,8 +1031,8 @@ class RobotWindow(QMainWindow):
         self.baud_combo.currentIndexChanged.connect(
             lambda _index: self._schedule_config_save()
         )
-        self.camera_source.textEdited.connect(self._schedule_config_save)
-        self.model_path.textEdited.connect(self._schedule_config_save)
+        self.camera_source.textChanged.connect(self._schedule_config_save)
+        self.model_path.textChanged.connect(self._schedule_config_save)
         self.step_control.valueChanged.connect(
             lambda _value: self._schedule_config_save()
         )
@@ -1058,7 +1067,7 @@ class RobotWindow(QMainWindow):
         self.config_save_timer.start()
 
     @Slot()
-    def _save_config(self) -> None:
+    def _save_config(self) -> bool:
         self.config.update(
             camera_source=self.camera_source.text().strip(),
             model_path=self.model_path.text().strip(),
@@ -1069,11 +1078,230 @@ class RobotWindow(QMainWindow):
         )
         try:
             self.config_store.save()
-            self.config_label.setText(f"Configuração guardada automaticamente: {CONFIG_PATH.name}")
+            self.config_label.setText(f"Configuração local: {CONFIG_PATH}")
             self.config_label.setStyleSheet("")
+            return True
         except Exception as exc:
             self.config_label.setText(f"Erro ao guardar configuração: {exc}")
             self.config_label.setStyleSheet("color:#b00020;")
+            return False
+
+    @staticmethod
+    def _validate_imported_config(loaded) -> dict:
+        if not isinstance(loaded, dict) or loaded.get("version") != 1:
+            raise ValueError("O ficheiro não é uma configuração RobMed versão 1.")
+
+        config = dict(DEFAULT_CONFIG)
+        config.update(loaded)
+        for key in ("camera_source", "model_path", "serial_port"):
+            if not isinstance(config.get(key), str):
+                raise ValueError(f"O campo «{key}» tem de ser texto.")
+
+        baud = config.get("baud")
+        if isinstance(baud, bool) or baud not in (57600, 115200, 1_000_000):
+            raise ValueError("O baud rate não é suportado.")
+        config["baud"] = int(baud)
+
+        try:
+            manual_step = float(config.get("manual_step_deg"))
+        except (TypeError, ValueError):
+            raise ValueError("O passo manual tem de ser um número.") from None
+        if not math.isfinite(manual_step) or not 0.1 <= manual_step <= 10.0:
+            raise ValueError("O passo manual tem de estar entre 0,1° e 10°.")
+        config["manual_step_deg"] = manual_step
+
+        raw_limits = config.get("motor_limits")
+        if not isinstance(raw_limits, dict):
+            raise ValueError("A configuração de limites dos motores é inválida.")
+        clean_limits = {}
+        for key, entry in raw_limits.items():
+            try:
+                dxl_id = int(key)
+            except (TypeError, ValueError):
+                raise ValueError(f"ID de motor inválido nos limites: {key}.") from None
+            if dxl_id not in MOTOR_IDS or not isinstance(entry, dict):
+                raise ValueError(f"Limites inválidos para o motor {key}.")
+            try:
+                minimum = float(entry["min_deg"])
+                maximum = float(entry["max_deg"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"Limites incompletos para o motor {key}.") from None
+            if (
+                not math.isfinite(minimum)
+                or not math.isfinite(maximum)
+                or not -MAX_RELATIVE_LIMIT_DEG <= minimum < maximum <= MAX_RELATIVE_LIMIT_DEG
+            ):
+                raise ValueError(f"Intervalo de limites inválido para o motor {key}.")
+            clean_limits[str(dxl_id)] = {
+                "min_deg": minimum,
+                "max_deg": maximum,
+            }
+        config["motor_limits"] = serialize_motor_limits(
+            normalize_motor_limits(clean_limits)
+        )
+
+        manual = config.get("manual_calibration")
+        if not isinstance(manual, dict):
+            raise ValueError("Os dados de calibração manual são inválidos.")
+        raw_columns = manual.get("columns", {})
+        if not isinstance(raw_columns, dict):
+            raise ValueError("As colunas de calibração têm um formato inválido.")
+        columns = {}
+        for key, values in raw_columns.items():
+            try:
+                dxl_id = int(key)
+                vector = tuple(float(value) for value in values)
+            except (TypeError, ValueError):
+                raise ValueError(f"Coluna de calibração inválida para o motor {key}.") from None
+            if (
+                dxl_id not in MOTOR_IDS
+                or len(vector) != 3
+                or not all(math.isfinite(value) for value in vector)
+            ):
+                raise ValueError(f"Coluna de calibração inválida para o motor {key}.")
+            columns[str(dxl_id)] = list(vector)
+
+        pose = manual.get("pose_encoder_deg")
+        if pose is not None:
+            if not isinstance(pose, dict):
+                raise ValueError("A pose de calibração tem um formato inválido.")
+            try:
+                pose = {
+                    str(dxl_id): float(pose[str(dxl_id)])
+                    for dxl_id in MOTOR_IDS
+                }
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Faltam posições na pose de calibração.") from None
+            if not all(math.isfinite(value) for value in pose.values()):
+                raise ValueError("A pose de calibração contém valores inválidos.")
+
+        setup = manual.get("setup")
+        if setup is not None:
+            if (
+                not isinstance(setup, dict)
+                or any(not isinstance(setup.get(key), str)
+                       for key in ("camera_source", "model_path", "serial_port"))
+                or isinstance(setup.get("baud"), bool)
+                or setup.get("baud") not in (57600, 115200, 1_000_000)
+            ):
+                raise ValueError("A configuração associada à calibração é inválida.")
+
+        config["manual_calibration"] = {
+            "columns": columns,
+            "pose_encoder_deg": pose,
+            "setup": setup,
+        }
+
+        calibration = config.get("calibration")
+        if calibration is not None:
+            try:
+                valid_calibration = RobotWindow._calibration_schema_valid(calibration)
+            except (KeyError, TypeError, ValueError):
+                valid_calibration = False
+            if not valid_calibration:
+                raise ValueError("Os dados de calibração XYZ são inválidos.")
+        return config
+
+    @Slot()
+    def _export_config(self) -> None:
+        self.config_save_timer.stop()
+        if not self._save_config():
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Exportar configuração",
+            str(APP_DIR / "robot_config.json"),
+            "Configuração RobMed (*.json)",
+        )
+        if not path:
+            return
+        try:
+            exported = ConfigStore(Path(path))
+            exported.data = dict(self.config)
+            exported.save()
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Falha na exportação", f"Não foi possível exportar: {exc}"
+            )
+            return
+        QMessageBox.information(
+            self, "Exportação concluída", f"Configuração exportada para:\n{path}"
+        )
+
+    @Slot()
+    def _import_config(self) -> None:
+        if (
+            self.motor_connected
+            or self._camera_is_running()
+            or self.follow_active
+            or self.manual_calibration_start is not None
+        ):
+            QMessageBox.warning(
+                self,
+                "Importação indisponível",
+                "Desliga os motores e a câmara e para qualquer captura antes de "
+                "importar uma configuração.",
+            )
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Importar configuração",
+            str(APP_DIR),
+            "Configuração RobMed (*.json);;Todos os ficheiros (*)",
+        )
+        if not path:
+            return
+
+        try:
+            loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+            imported = self._validate_imported_config(loaded)
+            local_store = ConfigStore(CONFIG_PATH)
+            local_store.data = dict(imported)
+            local_store.save()
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Falha na importação", f"Configuração não importada:\n{exc}"
+            )
+            return
+
+        self.config.clear()
+        self.config.update(imported)
+        self.motor_limits = normalize_motor_limits(imported["motor_limits"])
+        self.camera_source.setText(imported["camera_source"])
+        self.model_path.setText(imported["model_path"])
+        self.port_combo.setCurrentText(imported["serial_port"])
+        baud_index = self.baud_combo.findData(imported["baud"])
+        if baud_index >= 0:
+            self.baud_combo.setCurrentIndex(baud_index)
+        self.step_control.setValue(imported["manual_step_deg"])
+        for dxl_id, panel in self.motor_panels.items():
+            panel.set_limits(*self.motor_limits[dxl_id])
+        self.motor_limits_changed.emit(serialize_motor_limits(self.motor_limits))
+
+        manual = imported["manual_calibration"]
+        self.calibration_columns = {
+            int(key): tuple(values)
+            for key, values in manual["columns"].items()
+        }
+        self.manual_calibration_pose_encoder_deg = manual["pose_encoder_deg"]
+        self.manual_calibration_setup = manual["setup"]
+        self.manual_calibration_start = None
+        self.calibration_data = imported["calibration"]
+        self.calibration_valid = False
+        self._update_calibration_values()
+        self.calibration_status.setText(
+            "Configuração importada. Ligue os motores para validar a calibração "
+            "e a pose de referência."
+        )
+        self.config_save_timer.stop()
+        self.config_label.setText(f"Configuração local: {CONFIG_PATH}")
+        self.config_label.setStyleSheet("")
+        self._refresh_action_buttons()
+        QMessageBox.information(
+            self,
+            "Importação concluída",
+            f"Configuração importada e guardada em:\n{CONFIG_PATH}",
+        )
 
     def _camera_is_running(self) -> bool:
         return self.camera_worker is not None and self.camera_worker.isRunning()
