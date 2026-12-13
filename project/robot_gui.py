@@ -3,8 +3,8 @@
 Run from this directory after installing requirements-gui.txt:
     python robot_gui.py
 
-The application provides OpenCV face-centre detection, manual motor control,
-automatic image-space calibration, and calibrated face-centering.
+The application provides MediaPipe face landmarks, manual motor calibration,
+manual motor control, and calibrated XYZ face-centering.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from itertools import combinations
 from pathlib import Path
 
 import cv2
@@ -55,12 +56,15 @@ MOTOR_IDS = (1, 2, 3, 4)
 SOFT_LIMIT_DEG = 30.0
 PROFILE_VELOCITY = 10
 PROFILE_ACCELERATION = 5
-CALIBRATION_STEP_DEG = 2.0
+CALIBRATION_MIN_DELTA_DEG = 4.0
+CALIBRATION_MAX_DELTA_DEG = 15.0
+CALIBRATION_MIN_FEATURE_DELTA = 0.005
 FOLLOW_PERIOD_MS = 100
 FOLLOW_GAIN = 0.30
 FOLLOW_DEADBAND = 0.012
 FOLLOW_MAX_STEP_DEG = 0.4
 CALIBRATION_POSE_TOLERANCE_DEG = 3.0
+TARGET_EYE_SEPARATION_FRAC = 0.20
 
 DEFAULT_CONFIG = {
     "version": 1,
@@ -70,6 +74,11 @@ DEFAULT_CONFIG = {
     "baud": 1_000_000,
     "manual_step_deg": 2.0,
     "calibration": None,
+    "manual_calibration": {
+        "columns": {},
+        "pose_encoder_deg": None,
+        "setup": None,
+    },
 }
 
 
@@ -107,9 +116,9 @@ class FaceSamples:
         self._samples = deque(maxlen=maxlen)
         self._lock = threading.Lock()
 
-    def add(self, error_x: float, error_y: float) -> None:
+    def add(self, error_x: float, error_y: float, error_z: float) -> None:
         with self._lock:
-            self._samples.append((time.monotonic(), error_x, error_y))
+            self._samples.append((time.monotonic(), error_x, error_y, error_z))
 
     def average(self, window_s: float = 0.5, min_count: int = 4):
         now = time.monotonic()
@@ -120,6 +129,7 @@ class FaceSamples:
         return (
             statistics.mean(s[1] for s in recent),
             statistics.mean(s[2] for s in recent),
+            statistics.mean(s[3] for s in recent),
         )
 
     def latest(self, max_age_s: float = 0.5):
@@ -128,7 +138,7 @@ class FaceSamples:
             if not self._samples or now - self._samples[-1][0] > max_age_s:
                 return None
             sample = self._samples[-1]
-        return sample[1], sample[2]
+        return sample[1], sample[2], sample[3]
 
     def is_stable(self, window_s: float = 1.0, max_range: float = 0.04) -> bool:
         now = time.monotonic()
@@ -138,7 +148,12 @@ class FaceSamples:
             return False
         range_x = max(s[1] for s in recent) - min(s[1] for s in recent)
         range_y = max(s[2] for s in recent) - min(s[2] for s in recent)
-        return range_x <= max_range and range_y <= max_range
+        range_z = max(s[3] for s in recent) - min(s[3] for s in recent)
+        return (
+            range_x <= max_range
+            and range_y <= max_range
+            and range_z <= max_range
+        )
 
 
 class CameraWorker(QThread):
@@ -267,10 +282,22 @@ class CameraWorker(QThread):
                     ) / 2
                     error_x = eye_mid_x - target_eye_mid_x
                     error_y = eye_mid_y - target_eye_mid_y
-                    self.face_samples.add(error_x / width, error_y / height)
+                    eye_separation = math.hypot(
+                        points["right_eye"][0] - points["left_eye"][0],
+                        points["right_eye"][1] - points["left_eye"][1],
+                    )
+                    eye_separation_frac = eye_separation / width
+                    error_z = eye_separation_frac - TARGET_EYE_SEPARATION_FRAC
+                    self.face_samples.add(
+                        error_x / width,
+                        error_y / height,
+                        error_z,
+                    )
                     cv2.putText(
                         frame,
-                        f"Erro olhos: x={error_x:+.0f}px y={error_y:+.0f}px",
+                        f"XY: {error_x:+.0f}px, {error_y:+.0f}px  "
+                        f"Z: olhos {eye_separation_frac:.3f} (alvo "
+                        f"{TARGET_EYE_SEPARATION_FRAC:.2f})",
                         (15, 30),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.6,
@@ -280,7 +307,8 @@ class CameraWorker(QThread):
                     )
                     self.face_metrics.emit(
                         f"Olhos: Δx={error_x:+.0f}px, Δy={error_y:+.0f}px  |  "
-                        f"Boca: ({points['mouth'][0]}, {points['mouth'][1]}) px"
+                        f"Z: separação={eye_separation:.0f}px "
+                        f"(alvo {TARGET_EYE_SEPARATION_FRAC * width:.0f}px)"
                     )
 
                 rgb_display = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -653,31 +681,24 @@ class RobotWindow(QMainWindow):
         self.motor_connected = False
         self.motor_states = {}
         self.face_samples = FaceSamples()
-        self.calibration_active = False
-        self.calibration_returning = False
         self.calibration_valid = False
-        self.calibration_phase = ""
-        self.calibration_index = 0
         self.calibration_data = self.config.get("calibration")
-        self.calibration_columns = {}
-        self.calibration_base_rel = {}
-        self.calibration_pose_encoder_deg = {}
-        self.calibration_before = None
-        self.calibration_delta_deg = 0.0
-        self.calibration_target_rel = 0.0
-        self.calibration_deadline = 0.0
-        self.calibration_settle_at = None
+        manual_cal = self.config.get("manual_calibration") or {}
+        self.calibration_columns = {
+            int(key): tuple(float(v) for v in column)
+            for key, column in manual_cal.get("columns", {}).items()
+            if int(key) in MOTOR_IDS and len(column) == 3
+        }
+        self.manual_calibration_pose_encoder_deg = manual_cal.get("pose_encoder_deg")
+        self.manual_calibration_setup = manual_cal.get("setup")
+        self.manual_calibration_start = None
         self.follow_active = False
         self.follow_targets = {}
-        self._checked_saved_pose = False
 
         self.config_save_timer = QTimer(self)
         self.config_save_timer.setSingleShot(True)
         self.config_save_timer.setInterval(500)
         self.config_save_timer.timeout.connect(self._save_config)
-        self.calibration_timer = QTimer(self)
-        self.calibration_timer.setInterval(100)
-        self.calibration_timer.timeout.connect(self._calibration_tick)
         self.follow_timer = QTimer(self)
         self.follow_timer.setInterval(FOLLOW_PERIOD_MS)
         self.follow_timer.timeout.connect(self._follow_tick)
@@ -790,19 +811,40 @@ class RobotWindow(QMainWindow):
         self.face_status = QLabel("Rosto: —")
         self.face_status.setWordWrap(True)
         right_layout.addWidget(self.face_status)
+        calibration_box = QGroupBox("Calibração manual X/Y/Z")
+        calibration_layout = QVBoxLayout(calibration_box)
+        instructions = QLabel(
+            "X/Y usam o ponto médio dos olhos; Z usa a separação aparente entre eles. "
+            "Escolhe um motor, regista a pose, move-o manualmente 4–15° e regista "
+            "o efeito. Repete para os quatro; regressa à pose de referência entre medições."
+        )
+        instructions.setWordWrap(True)
+        calibration_layout.addWidget(instructions)
         calibration_row = QHBoxLayout()
-        self.calibration_button = QPushButton("Calibrar motores")
+        self.calibration_motor_combo = QComboBox()
+        for dxl_id in MOTOR_IDS:
+            self.calibration_motor_combo.addItem(f"Motor ID {dxl_id}", dxl_id)
+        self.calibration_button = QPushButton("Registar antes")
         self.calibration_button.setEnabled(False)
-        self.calibration_button.clicked.connect(self._start_calibration)
+        self.calibration_button.clicked.connect(self._capture_calibration_before)
+        self.calibration_result_button = QPushButton("Registar efeito")
+        self.calibration_result_button.setEnabled(False)
+        self.calibration_result_button.clicked.connect(self._capture_calibration_after)
         self.follow_button = QPushButton("Iniciar seguimento")
         self.follow_button.setEnabled(False)
         self.follow_button.clicked.connect(self._toggle_follow)
+        calibration_row.addWidget(self.calibration_motor_combo)
         calibration_row.addWidget(self.calibration_button)
+        calibration_row.addWidget(self.calibration_result_button)
         calibration_row.addWidget(self.follow_button)
-        right_layout.addLayout(calibration_row)
+        calibration_layout.addLayout(calibration_row)
         self.calibration_status = QLabel("Calibração: necessária")
         self.calibration_status.setWordWrap(True)
-        right_layout.addWidget(self.calibration_status)
+        calibration_layout.addWidget(self.calibration_status)
+        self.calibration_values = QLabel("Medições por motor: —")
+        self.calibration_values.setWordWrap(True)
+        calibration_layout.addWidget(self.calibration_values)
+        right_layout.addWidget(calibration_box)
 
         step_row = QHBoxLayout()
         step_row.addWidget(QLabel("Passo manual:"))
@@ -848,6 +890,7 @@ class RobotWindow(QMainWindow):
         self.step_control.valueChanged.connect(
             lambda _value: self._schedule_config_save()
         )
+        self._update_calibration_values()
 
     @Slot()
     def refresh_ports(self) -> None:
@@ -897,33 +940,56 @@ class RobotWindow(QMainWindow):
     def _camera_is_running(self) -> bool:
         return self.camera_worker is not None and self.camera_worker.isRunning()
 
+    def _current_setup(self) -> dict:
+        return {
+            "camera_source": self.camera_source.text().strip(),
+            "model_path": self.model_path.text().strip(),
+            "serial_port": self.port_combo.currentText().strip(),
+            "baud": int(self.baud_combo.currentData()),
+        }
+
+    def _update_calibration_values(self) -> None:
+        if not self.calibration_columns:
+            self.calibration_values.setText("Medições por motor: —")
+            return
+        degrees_to_radians = math.pi / 180.0
+        lines = []
+        for dxl_id in sorted(self.calibration_columns):
+            x, y, z = self.calibration_columns[dxl_id]
+            lines.append(
+                f"ID {dxl_id}: X {x * degrees_to_radians * 100:+.2f}%/°; "
+                f"Y {y * degrees_to_radians * 100:+.2f}%/°; "
+                f"Z {z * degrees_to_radians * 100:+.2f}%/°"
+            )
+        self.calibration_values.setText("Medições por motor:\n" + "\n".join(lines))
+
     def _refresh_action_buttons(self) -> None:
-        face_ready = self.face_samples.latest(max_age_s=0.7) is not None
+        camera_ready = self._camera_is_running()
+        face_stable = self.face_samples.is_stable()
+        sample_pending = self.manual_calibration_start is not None
         self.calibration_button.setText(
-            "Cancelar calibração" if self.calibration_active else "Calibrar motores"
+            "Cancelar amostra" if sample_pending else "Registar antes"
         )
         self.calibration_button.setEnabled(
-            self.calibration_active
+            sample_pending
             or (
-                self.motor_connected
-                and self._camera_is_running()
-                and face_ready
+                self.motor_connected and camera_ready and face_stable
                 and not self.follow_active
-                and not self.calibration_returning
             )
         )
+        self.calibration_result_button.setEnabled(
+            self.motor_connected and camera_ready and face_stable
+            and not self.follow_active and sample_pending
+        )
+        self.calibration_motor_combo.setEnabled(not sample_pending and not self.follow_active)
         self.follow_button.setText(
             "Parar seguimento" if self.follow_active else "Iniciar seguimento"
         )
         self.follow_button.setEnabled(
             self.follow_active
             or (
-                self.motor_connected
-                and self._camera_is_running()
-                and self.calibration_valid
-                and face_ready
-                and not self.calibration_active
-                and not self.calibration_returning
+                self.motor_connected and camera_ready and self.calibration_valid
+                and face_stable and not sample_pending
             )
         )
 
@@ -934,56 +1000,74 @@ class RobotWindow(QMainWindow):
 
     @Slot(int, float)
     def _manual_move(self, dxl_id: int, relative_degrees: float) -> None:
-        if self.calibration_active or self.calibration_returning or self.follow_active:
-            self._show_error("Pare a calibração/seguimento antes do controlo manual.")
+        if self.follow_active:
+            self._show_error("Pare o seguimento antes do controlo manual.")
             return
         self.move_requested.emit(dxl_id, relative_degrees)
 
+    @staticmethod
+    def _angle_difference(a: float, b: float) -> float:
+        return (a - b + 180.0) % 360.0 - 180.0
+
+    def _encoder_pose_matches(self, pose, tolerance=CALIBRATION_POSE_TOLERANCE_DEG) -> bool:
+        if not isinstance(pose, dict) or not all(i in self.motor_states for i in MOTOR_IDS):
+            return False
+        try:
+            return all(
+                abs(self._angle_difference(
+                    float(self.motor_states[i]["encoder_deg"]), float(pose[str(i)])
+                )) <= tolerance
+                for i in MOTOR_IDS
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+
     def _check_saved_calibration_pose(self) -> None:
-        if self.calibration_active or self.follow_active or not self.motor_connected:
+        if self.follow_active or self.manual_calibration_start is not None or not self.motor_connected:
             return
         calibration = self.config.get("calibration")
         if not self._calibration_schema_valid(calibration):
             self.calibration_data = None
             self.calibration_valid = False
-            self.calibration_status.setText("Calibração: necessária")
-            self._refresh_action_buttons()
-            return
-        pose = calibration.get("pose_encoder_deg") if isinstance(calibration, dict) else None
-        setup_matches = (
-            calibration.get("camera_source") == self.camera_source.text().strip()
-            and calibration.get("model_path") == self.model_path.text().strip()
-            and calibration.get("serial_port") == self.port_combo.currentText().strip()
-            and calibration.get("baud") == int(self.baud_combo.currentData())
-        )
-        if not isinstance(pose, dict) or not all(i in self.motor_states for i in MOTOR_IDS):
-            self.calibration_valid = False
-            self.calibration_status.setText("Calibração: necessária")
+            measured = len(self.calibration_columns)
+            if measured:
+                self.calibration_status.setText(
+                    f"Calibração manual parcial: {measured}/4 motores medidos; "
+                    "falta um conjunto independente de X/Y/Z."
+                )
+            else:
+                self.calibration_status.setText("Calibração manual necessária.")
             self._refresh_action_buttons()
             return
 
-        def angle_difference(a, b):
-            return (a - b + 180.0) % 360.0 - 180.0
-
-        matches = setup_matches and all(
-            abs(angle_difference(
-                float(self.motor_states[i]["encoder_deg"]),
-                float(pose.get(str(i), float("inf"))),
-            )) <= CALIBRATION_POSE_TOLERANCE_DEG
-            for i in MOTOR_IDS
-        )
         self.calibration_data = calibration
-        self.calibration_valid = matches
-        if matches:
-            ids = calibration.get("motors", [])
+        setup_matches = all(
+            calibration.get(key) == value
+            for key, value in self._current_setup().items()
+        )
+        pose_matches = self._encoder_pose_matches(calibration.get("pose_encoder_deg"))
+        self.calibration_valid = setup_matches and pose_matches
+        if self.calibration_valid:
+            ids = calibration["motors"]
+            held = next(i for i in MOTOR_IDS if i not in ids)
             self.calibration_status.setText(
-                f"Calibração válida: eixos de seguimento IDs {ids[0]} e {ids[1]}"
+                f"Calibração XYZ válida: IDs {ids[0]}, {ids[1]}, {ids[2]}; "
+                f"ID {held} fica fixo."
             )
         else:
             self.calibration_status.setText(
-                "Calibração guardada, mas a pose mudou; calibre novamente."
+                "Regressa à pose de referência e verifica câmara/modelo/porta "
+                "para ativar a calibração guardada."
             )
         self._refresh_action_buttons()
+
+    @staticmethod
+    def _determinant_3x3(matrix) -> float:
+        return (
+            matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+            - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+            + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0])
+        )
 
     @staticmethod
     def _calibration_schema_valid(calibration) -> bool:
@@ -993,355 +1077,304 @@ class RobotWindow(QMainWindow):
         jacobian = calibration.get("jacobian")
         pose = calibration.get("pose_encoder_deg")
         if (
-            not isinstance(motors, list)
-            or len(motors) != 2
-            or motors[0] == motors[1]
-            or any(motor not in MOTOR_IDS for motor in motors)
-            or not isinstance(calibration.get("camera_source"), str)
-            or not isinstance(calibration.get("model_path"), str)
-            or not isinstance(calibration.get("serial_port"), str)
-            or not isinstance(calibration.get("baud"), int)
-            or not isinstance(jacobian, list)
-            or len(jacobian) != 2
-            or any(not isinstance(row, list) or len(row) != 2 for row in jacobian)
+            not isinstance(motors, list) or len(motors) != 3
+            or len(set(motors)) != 3 or any(motor not in MOTOR_IDS for motor in motors)
+            or not isinstance(jacobian, list) or len(jacobian) != 3
+            or any(not isinstance(row, list) or len(row) != 3 for row in jacobian)
             or not isinstance(pose, dict)
+            or any(not isinstance(calibration.get(k), str)
+                   for k in ("camera_source", "model_path", "serial_port"))
+            or not isinstance(calibration.get("baud"), int)
         ):
             return False
         try:
-            values = [float(value) for row in jacobian for value in row]
+            matrix = [[float(value) for value in row] for row in jacobian]
+            values = [value for row in matrix for value in row]
             values.extend(float(pose[str(i)]) for i in MOTOR_IDS)
         except (TypeError, ValueError, KeyError):
             return False
         if not all(math.isfinite(value) for value in values):
             return False
-        determinant = (
-            float(jacobian[0][0]) * float(jacobian[1][1])
-            - float(jacobian[0][1]) * float(jacobian[1][0])
-        )
-        return abs(determinant) >= 1e-8
+        return abs(RobotWindow._determinant_3x3(matrix)) >= 1e-8
 
     @Slot()
-    def _start_calibration(self) -> None:
-        if self.calibration_active:
-            self._abort_calibration("Calibração cancelada pelo utilizador.")
-            return
-        if self.calibration_returning:
-            self._show_error("Aguarde o robô regressar à pose inicial.")
+    def _capture_calibration_before(self) -> None:
+        if self.manual_calibration_start is not None:
+            self.manual_calibration_start = None
+            self.calibration_status.setText(
+                "Amostra cancelada; as medições já registadas foram mantidas."
+            )
+            self._refresh_action_buttons()
             return
         if not self.motor_connected or not self._camera_is_running():
-            self._show_error("Ligue os motores e a câmara antes de calibrar.")
+            self._show_error("Ligue os motores e a câmara antes de registar.")
             return
         if not self.face_samples.is_stable():
-            self._show_error("Mantenha o rosto visível e imóvel durante a calibração.")
+            self._show_error("Mantenha o rosto visível e imóvel durante a captura.")
             return
         if not all(i in self.motor_states for i in MOTOR_IDS):
             self._show_error("Ainda não há estado atualizado dos quatro motores.")
             return
-
-        answer = QMessageBox.warning(
-            self,
-            "Calibração automática",
-            "A calibração irá ativar o torque dos quatro motores, testar cada um "
-            f"com um movimento de {CALIBRATION_STEP_DEG:g}° e regressar à pose inicial. "
-            "Apoie o braço, mantenha a pessoa imóvel e a zona livre. Continuar?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        features = self.face_samples.average(window_s=0.5, min_count=4)
+        if features is None:
+            self._show_error("Aguarde algumas imagens estáveis do rosto.")
             return
 
-        self.calibration_base_rel = {
-            i: float(self.motor_states[i]["position_deg"]) for i in MOTOR_IDS
+        setup = self._current_setup()
+        current_pose = {
+            str(i): float(self.motor_states[i]["encoder_deg"]) for i in MOTOR_IDS
         }
-        self.calibration_pose_encoder_deg = {
-            i: float(self.motor_states[i]["encoder_deg"]) for i in MOTOR_IDS
-        }
-        self.calibration_columns = {}
-        self.calibration_index = 0
-        self.calibration_active = True
-        self.calibration_phase = "prepare"
-        self.calibration_before = None
-        self.calibration_settle_at = None
-        self.calibration_deadline = time.monotonic() + 0.8
+        old_columns = bool(self.calibration_columns)
+        if (
+            self.manual_calibration_pose_encoder_deg is None
+            or self.manual_calibration_setup != setup
+            or not self._encoder_pose_matches(self.manual_calibration_pose_encoder_deg)
+        ):
+            if old_columns or self.config.get("calibration"):
+                answer = QMessageBox.question(
+                    self,
+                    "Nova pose de calibração",
+                    "A pose atual difere da referência anterior. Usá-la como nova "
+                    "referência e apagar as medições anteriores?",
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            self.manual_calibration_pose_encoder_deg = current_pose
+            self.manual_calibration_setup = setup
+            self.calibration_columns = {}
+            self._update_calibration_values()
+            self.calibration_data = None
+            self.calibration_valid = False
+            self.config["calibration"] = None
+
+        dxl_id = int(self.calibration_motor_combo.currentData())
+        # A new sample changes the local image Jacobian, so require a fresh
+        # three-axis solution before enabling follow again.
+        self.config["calibration"] = None
+        self.calibration_data = None
         self.calibration_valid = False
-        self.calibration_status.setText("Calibração: a fixar a pose inicial…")
+        self.manual_calibration_start = {
+            "motor_id": dxl_id,
+            "position_deg": float(self.motor_states[dxl_id]["position_deg"]),
+            "features": features,
+            "setup": setup,
+        }
+        self.config["manual_calibration"] = {
+            "columns": {str(i): list(col) for i, col in self.calibration_columns.items()},
+            "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
+            "setup": self.manual_calibration_setup,
+        }
+        self._save_config()
+        self.calibration_status.setText(
+            f"ID {dxl_id}: pose inicial {self.manual_calibration_start['position_deg']:+.1f}° "
+            "registada. Move-o manualmente entre "
+            f"{CALIBRATION_MIN_DELTA_DEG:g}° e {CALIBRATION_MAX_DELTA_DEG:g}°; "
+            "mantém os outros motores na pose de referência. Depois regressa a "
+            "esta posição antes de calibrar outro motor."
+        )
         self._refresh_action_buttons()
 
-        # Hold all joints at the measured pose; then perturb only one joint at a time.
-        for dxl_id in MOTOR_IDS:
-            self.move_requested.emit(dxl_id, self.calibration_base_rel[dxl_id])
-            self.motor_panels[dxl_id].target.setValue(self.calibration_base_rel[dxl_id])
-        self.calibration_timer.start()
-
-    def _calibration_tick(self) -> None:
-        if not self.calibration_active:
-            self.calibration_timer.stop()
+    @Slot()
+    def _capture_calibration_after(self) -> None:
+        start = self.manual_calibration_start
+        if start is None:
+            self._show_error("Regista primeiro a pose inicial.")
             return
         if not self.motor_connected or not self._camera_is_running():
-            self._abort_calibration("Ligação perdida durante a calibração.")
+            self._show_error("Ligue os motores e a câmara antes de registar o efeito.")
             return
-        if self.face_samples.latest(max_age_s=0.8) is None:
-            self._abort_calibration("Rosto perdido; calibração cancelada.")
+        if not self.face_samples.is_stable():
+            self._show_error("Espera que o rosto e o robô estabilizem antes da captura.")
             return
 
-        now = time.monotonic()
-        if self.calibration_phase == "prepare":
-            if now < self.calibration_deadline:
-                return
-            baseline = self.face_samples.average(window_s=0.5, min_count=4)
-            if baseline is None:
-                return
-            if self.calibration_index >= len(MOTOR_IDS):
-                self._finish_calibration()
-                return
-
-            dxl_id = MOTOR_IDS[self.calibration_index]
-            state = self.motor_states.get(dxl_id)
-            if state is None:
-                self._abort_calibration(f"Sem leitura do motor ID {dxl_id}.")
-                return
-            encoder_deg = float(state["encoder_deg"])
-            signed_step = (
-                CALIBRATION_STEP_DEG
-                if encoder_deg + CALIBRATION_STEP_DEG <= 179.5
-                else -CALIBRATION_STEP_DEG
+        dxl_id = start["motor_id"]
+        if start["setup"] != self._current_setup():
+            self.manual_calibration_start = None
+            self._show_error(
+                "A câmara/modelo/porta mudou durante a medição; regista uma nova pose inicial."
             )
-            target_rel = self.calibration_base_rel[dxl_id] + signed_step
-            if abs(target_rel) > SOFT_LIMIT_DEG:
-                self._abort_calibration(
-                    f"ID {dxl_id}: o passo de calibração excede o limite relativo."
-                )
-                return
-            self.calibration_before = baseline
-            self.calibration_delta_deg = signed_step
-            self.calibration_target_rel = target_rel
-            self.calibration_deadline = now + 3.0
-            self.calibration_settle_at = None
-            self.calibration_phase = "out"
-            self.calibration_status.setText(
-                f"Calibração: a testar ID {dxl_id} "
-                f"({self.calibration_index + 1}/{len(MOTOR_IDS)})…"
-            )
-            self.move_requested.emit(dxl_id, target_rel)
-            self.motor_panels[dxl_id].target.setValue(target_rel)
+            self._refresh_action_buttons()
             return
-
-        dxl_id = MOTOR_IDS[self.calibration_index]
+        if int(self.calibration_motor_combo.currentData()) != dxl_id:
+            self._show_error("Seleciona o mesmo motor usado no registo inicial.")
+            return
         state = self.motor_states.get(dxl_id)
-        if state is None:
-            self._abort_calibration(f"Sem leitura do motor ID {dxl_id}.")
+        features_after = self.face_samples.average(window_s=0.5, min_count=4)
+        if state is None or features_after is None:
+            self._show_error("Faltam leituras atuais do motor ou da câmara.")
             return
 
-        if self.calibration_phase == "out":
-            reached = (
-                abs(float(state["position_deg"]) - self.calibration_target_rel) <= 0.8
+        delta_deg = float(state["position_deg"]) - start["position_deg"]
+        if not CALIBRATION_MIN_DELTA_DEG <= abs(delta_deg) <= CALIBRATION_MAX_DELTA_DEG:
+            self._show_error(
+                f"O ID {dxl_id} mudou {delta_deg:+.1f}°. Move-o pelo menos "
+                f"{CALIBRATION_MIN_DELTA_DEG:g}° e no máximo {CALIBRATION_MAX_DELTA_DEG:g}°."
             )
-            if reached:
-                if self.calibration_settle_at is None:
-                    self.calibration_settle_at = now + 0.4
-                    return
-                if now < self.calibration_settle_at:
-                    return
-                after = self.face_samples.average(window_s=0.5, min_count=4)
-                if after is None:
-                    return
-                delta_rad = math.radians(self.calibration_delta_deg)
-                self.calibration_columns[dxl_id] = (
-                    (after[0] - self.calibration_before[0]) / delta_rad,
-                    (after[1] - self.calibration_before[1]) / delta_rad,
-                )
-                self.calibration_phase = "back"
-                self.calibration_deadline = now + 3.0
-                self.calibration_settle_at = None
-                self.move_requested.emit(
-                    dxl_id, self.calibration_base_rel[dxl_id]
-                )
-                self.motor_panels[dxl_id].target.setValue(
-                    self.calibration_base_rel[dxl_id]
-                )
-            elif now > self.calibration_deadline:
-                self._abort_calibration(f"ID {dxl_id} não chegou ao alvo de teste.")
             return
 
-        if self.calibration_phase == "back":
-            base = self.calibration_base_rel[dxl_id]
-            reached = abs(float(state["position_deg"]) - base) <= 0.8
-            if reached:
-                if self.calibration_settle_at is None:
-                    self.calibration_settle_at = now + 0.35
-                    return
-                if now < self.calibration_settle_at:
-                    return
-                after_return = self.face_samples.average(window_s=0.5, min_count=4)
-                if after_return is None:
-                    return
-                drift = math.hypot(
-                    after_return[0] - self.calibration_before[0],
-                    after_return[1] - self.calibration_before[1],
+        reference = self.manual_calibration_pose_encoder_deg
+        for other_id in MOTOR_IDS:
+            if other_id == dxl_id:
+                continue
+            actual = float(self.motor_states[other_id]["encoder_deg"])
+            expected = float(reference[str(other_id)])
+            if abs(self._angle_difference(actual, expected)) > CALIBRATION_POSE_TOLERANCE_DEG:
+                self._show_error(
+                    f"ID {other_id} saiu da pose de referência; calibre um motor de cada vez."
                 )
-                if drift > 0.06:
-                    self._abort_calibration(
-                        "A posição do rosto mudou durante o teste. "
-                        "Mantenha-o imóvel e tente novamente."
-                    )
-                    return
-                self.calibration_index += 1
-                self.calibration_phase = "prepare"
-                self.calibration_deadline = now + 0.2
-                self.calibration_settle_at = None
-            elif now > self.calibration_deadline:
-                self._abort_calibration(f"ID {dxl_id} não regressou à pose inicial.")
+                return
+
+        delta_features = tuple(
+            after - before for after, before in zip(features_after, start["features"])
+        )
+        if math.sqrt(sum(value * value for value in delta_features)) < CALIBRATION_MIN_FEATURE_DELTA:
+            self._show_error(
+                "A alteração X/Y/Z é pequena face ao ruído. Move mais o motor e regista novamente."
+            )
+            return
+
+        delta_rad = math.radians(delta_deg)
+        self.calibration_columns[dxl_id] = tuple(
+            value / delta_rad for value in delta_features
+        )
+        self._update_calibration_values()
+        self.manual_calibration_start = None
+        self.config["manual_calibration"] = {
+            "columns": {str(i): list(col) for i, col in self.calibration_columns.items()},
+            "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
+            "setup": self.manual_calibration_setup,
+        }
+        self._rebuild_calibration()
+        self._save_config()
+        self._refresh_action_buttons()
 
     @staticmethod
-    def _choose_motor_pair(columns):
+    def _choose_motor_triplet(columns):
         best = None
         best_score = 0.0
-        ids = sorted(columns)
-        for index, first in enumerate(ids):
-            a = columns[first]
-            norm_a = math.hypot(a[0], a[1])
-            if norm_a < 0.12:
+        for ids in combinations(sorted(columns), 3):
+            vectors = [columns[i] for i in ids]
+            norms = [math.sqrt(sum(value * value for value in vector)) for vector in vectors]
+            if min(norms) < 0.05:
                 continue
-            for second in ids[index + 1:]:
-                b = columns[second]
-                norm_b = math.hypot(b[0], b[1])
-                if norm_b < 0.12:
-                    continue
-                determinant = a[0] * b[1] - b[0] * a[1]
-                independence = abs(determinant) / (norm_a * norm_b)
-                if independence < 0.25:
-                    continue
-                score = min(norm_a, norm_b) * independence
-                if score > best_score:
-                    best = (first, second)
-                    best_score = score
+            matrix = [[vectors[col][row] for col in range(3)] for row in range(3)]
+            determinant = abs(RobotWindow._determinant_3x3(matrix))
+            independence = determinant / (norms[0] * norms[1] * norms[2])
+            if independence < 0.12:
+                continue
+            score = min(norms) * independence
+            if score > best_score:
+                best, best_score = ids, score
         return best
 
-    def _finish_calibration(self) -> None:
-        self.calibration_timer.stop()
-        pair = self._choose_motor_pair(self.calibration_columns)
-        self.calibration_active = False
-        self.calibration_phase = ""
-        if pair is None:
-            self._abort_calibration(
-                "Não foi possível encontrar dois eixos independentes. "
-                "Verifique a pose da câmara/rosto e tente novamente."
+    def _rebuild_calibration(self) -> None:
+        triplet = self._choose_motor_triplet(self.calibration_columns)
+        self.calibration_data = None
+        self.config["calibration"] = None
+        self.calibration_valid = False
+        count = len(self.calibration_columns)
+        if triplet is None:
+            self.calibration_status.setText(
+                f"Medições guardadas: {count}/4. Ainda não há três eixos independentes para X/Y/Z."
             )
             return
 
-        first, second = pair
-        a = self.calibration_columns[first]
-        b = self.calibration_columns[second]
+        jacobian = [
+            [self.calibration_columns[i][row] for i in triplet]
+            for row in range(3)
+        ]
         self.calibration_data = {
-            "motors": [first, second],
-            "jacobian": [[a[0], b[0]], [a[1], b[1]]],
+            "motors": list(triplet),
+            "jacobian": jacobian,
             "columns": {
-                str(i): [column[0], column[1]]
-                for i, column in self.calibration_columns.items()
+                str(i): list(column) for i, column in self.calibration_columns.items()
             },
-            "pose_encoder_deg": {
-                str(i): self.calibration_pose_encoder_deg[i] for i in MOTOR_IDS
-            },
-            "camera_source": self.camera_source.text().strip(),
-            "model_path": self.model_path.text().strip(),
-            "serial_port": self.port_combo.currentText().strip(),
-            "baud": int(self.baud_combo.currentData()),
-            "step_deg": CALIBRATION_STEP_DEG,
+            "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
+            **self._current_setup(),
+            "target_eye_separation_frac": TARGET_EYE_SEPARATION_FRAC,
         }
         self.config["calibration"] = self.calibration_data
-        self.calibration_valid = True
-        self.calibration_status.setText(
-            f"Calibração concluída: eixos de seguimento IDs {first} e {second}"
-        )
-        self._save_config()
-        self.status_label.setStyleSheet("")
-        self.status_label.setText(
-            "Calibração guardada automaticamente em robot_config.json."
-        )
-        self._refresh_action_buttons()
-
-    def _abort_calibration(self, reason: str) -> None:
-        was_active = self.calibration_active
-        self.calibration_timer.stop()
-        self.calibration_active = False
-        self.calibration_phase = ""
-        if was_active and self.motor_connected:
-            self.calibration_returning = True
-            for dxl_id in MOTOR_IDS:
-                base = self.calibration_base_rel.get(dxl_id)
-                if base is not None:
-                    self.move_requested.emit(dxl_id, base)
-                    self.motor_panels[dxl_id].target.setValue(base)
-        self.calibration_status.setText(f"Calibração cancelada: {reason}")
-        self._set_status(reason)
-        self._check_saved_calibration_pose()
-        self._refresh_action_buttons()
+        if self._calibration_pose_matches():
+            self.calibration_valid = True
+            held = next(i for i in MOTOR_IDS if i not in triplet)
+            self.calibration_status.setText(
+                f"Calibração XYZ pronta: IDs {triplet[0]}, {triplet[1]}, "
+                f"{triplet[2]}; ID {held} fica fixo."
+            )
+        else:
+            self.calibration_status.setText(
+                f"Medições XYZ guardadas ({count}/4). Regressa à pose de referência "
+                "para ativar o seguimento."
+            )
 
     def _calibration_pose_matches(self) -> bool:
         calibration = self.config.get("calibration")
         if not self._calibration_schema_valid(calibration):
             return False
-        if (
-            calibration.get("camera_source") != self.camera_source.text().strip()
-            or calibration.get("model_path") != self.model_path.text().strip()
-            or calibration.get("serial_port") != self.port_combo.currentText().strip()
-            or calibration.get("baud") != int(self.baud_combo.currentData())
-        ):
+        if any(calibration.get(key) != value for key, value in self._current_setup().items()):
             return False
-        pose = calibration.get("pose_encoder_deg")
-        if not isinstance(pose, dict) or not all(i in self.motor_states for i in MOTOR_IDS):
-            return False
-        return all(
-            abs(
-                (float(self.motor_states[i]["encoder_deg"])
-                 - float(pose.get(str(i), 1e9)) + 180.0) % 360.0 - 180.0
-            ) <= CALIBRATION_POSE_TOLERANCE_DEG
-            for i in MOTOR_IDS
-        )
+        return self._encoder_pose_matches(calibration.get("pose_encoder_deg"))
+
+    def _solve_3x3(self, matrix, vector):
+        augmented = [
+            [float(value) for value in row] + [float(vector[index])]
+            for index, row in enumerate(matrix)
+        ]
+        for col in range(3):
+            pivot = max(range(col, 3), key=lambda row: abs(augmented[row][col]))
+            if abs(augmented[pivot][col]) < 1e-8:
+                return None
+            augmented[col], augmented[pivot] = augmented[pivot], augmented[col]
+            scale = augmented[col][col]
+            augmented[col] = [value / scale for value in augmented[col]]
+            for row in range(3):
+                if row == col:
+                    continue
+                factor = augmented[row][col]
+                augmented[row] = [
+                    value - factor * pivot_value
+                    for value, pivot_value in zip(augmented[row], augmented[col])
+                ]
+        return [augmented[row][3] for row in range(3)]
 
     @Slot()
     def _toggle_follow(self) -> None:
         if self.follow_active:
             self._stop_follow()
             return
-        if self.calibration_returning:
-            self._show_error("Aguarde o robô regressar à pose inicial.")
-            return
         if not self.motor_connected or not self._camera_is_running():
             self._show_error("Ligue os motores e a câmara antes do seguimento.")
             return
         if not self.calibration_valid or not self._calibration_pose_matches():
-            self._show_error("Calibração inválida para a pose atual; calibre novamente.")
+            self._show_error("Medições XYZ inválidas para a pose atual; calibre novamente.")
             self.calibration_valid = False
             self._refresh_action_buttons()
             return
-        face = self.face_samples.latest()
-        if face is None:
+        if self.face_samples.latest() is None:
             self._show_error("O rosto não está visível; o seguimento não foi iniciado.")
             return
         answer = QMessageBox.warning(
             self,
-            "Seguimento automático",
-            "O robô irá mover os motores calibrados para centrar o rosto. "
-            "Mantenha a pessoa afastada e a zona de movimento livre. Continuar?",
+            "Seguimento automático XYZ",
+            "O robô irá mover três motores para centrar o rosto e manter o seu "
+            "tamanho na imagem. O quarto eixo fica fixo. Mantenha a pessoa afastada. Continuar?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
 
-        calibration = self.calibration_data
         self.follow_targets = {
             i: float(self.motor_states[i]["position_deg"]) for i in MOTOR_IDS
         }
-        # Enable position-hold at the current pose for every joint.
         for dxl_id in MOTOR_IDS:
             self.move_requested.emit(dxl_id, self.follow_targets[dxl_id])
         self.follow_active = True
         self.follow_timer.start()
+        held = next(i for i in MOTOR_IDS if i not in self.calibration_data["motors"])
         self.calibration_status.setText(
-            f"Seguimento ativo nos IDs {calibration['motors'][0]} e "
-            f"{calibration['motors'][1]}; os outros eixos mantêm a pose."
+            f"Seguimento XYZ ativo nos IDs {self.calibration_data['motors']}; "
+            f"ID {held} mantém a pose."
         )
         self._refresh_action_buttons()
 
@@ -1358,29 +1391,26 @@ class RobotWindow(QMainWindow):
                 "Seguimento em pausa: rosto perdido; motores mantêm a última pose."
             )
             return
-
-        ex = 0.0 if abs(error[0]) < FOLLOW_DEADBAND else error[0]
-        ey = 0.0 if abs(error[1]) < FOLLOW_DEADBAND else error[1]
-        if ex == 0.0 and ey == 0.0:
+        controlled_error = [
+            0.0 if abs(value) < FOLLOW_DEADBAND else value for value in error
+        ]
+        if all(value == 0.0 for value in controlled_error):
             return
 
-        calibration = self.calibration_data
-        j = calibration["jacobian"]
-        determinant = j[0][0] * j[1][1] - j[0][1] * j[1][0]
-        if abs(determinant) < 1e-8:
-            self._stop_follow()
-            self._show_error("Matriz de calibração inválida; seguimento parado.")
-            return
-
-        # dq = -gain * inverse(J) * image_error
-        delta_first = -FOLLOW_GAIN * (j[1][1] * ex - j[0][1] * ey) / determinant
-        delta_second = -FOLLOW_GAIN * (-j[1][0] * ex + j[0][0] * ey) / determinant
-        deltas = (
-            (calibration["motors"][0], math.degrees(delta_first)),
-            (calibration["motors"][1], math.degrees(delta_second)),
+        jacobian = self.calibration_data["jacobian"]
+        command = self._solve_3x3(
+            jacobian, [-FOLLOW_GAIN * value for value in controlled_error]
         )
-        for dxl_id, delta in deltas:
-            delta = max(-FOLLOW_MAX_STEP_DEG, min(FOLLOW_MAX_STEP_DEG, delta))
+        if command is None:
+            self._stop_follow()
+            self._show_error("Matriz XYZ inválida; seguimento parado.")
+            return
+
+        for index, dxl_id in enumerate(self.calibration_data["motors"]):
+            delta = max(
+                -FOLLOW_MAX_STEP_DEG,
+                min(FOLLOW_MAX_STEP_DEG, math.degrees(command[index])),
+            )
             target = self.follow_targets[dxl_id] + delta
             target = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, target))
             if abs(target - self.follow_targets[dxl_id]) < 0.03:
@@ -1401,8 +1431,8 @@ class RobotWindow(QMainWindow):
 
     @Slot()
     def _toggle_motor_connection(self) -> None:
-        if self.calibration_active or self.calibration_returning or self.follow_active:
-            self._show_error("Pare o seguimento/calibração antes de desligar os motores.")
+        if self.follow_active:
+            self._show_error("Pare o seguimento antes de desligar os motores.")
             return
         if self.motor_connected:
             answer = QMessageBox.warning(
@@ -1439,10 +1469,9 @@ class RobotWindow(QMainWindow):
             for panel in self.motor_panels.values():
                 panel.target.setValue(0.0)
             self.calibration_valid = False
-            self.calibration_returning = False
+            self.manual_calibration_start = None
             self._stop_follow()
         else:
-            self._checked_saved_pose = False
             self._check_saved_calibration_pose()
         self._refresh_action_buttons()
 
@@ -1453,32 +1482,13 @@ class RobotWindow(QMainWindow):
             self.motor_panels[dxl_id].update_state(state)
             if self.follow_active and dxl_id in self.follow_targets:
                 self.motor_panels[dxl_id].target.setValue(self.follow_targets[dxl_id])
-        if self.calibration_returning and all(i in states for i in MOTOR_IDS):
-            returned = all(
-                abs(
-                    float(states[i]["position_deg"])
-                    - self.calibration_base_rel.get(i, float("inf"))
-                ) <= 0.8
-                for i in MOTOR_IDS
-            )
-            if returned:
-                self.calibration_returning = False
-                self.calibration_status.setText(
-                    "Pose inicial recuperada; pode repetir a calibração."
-                )
-                self._refresh_action_buttons()
         self._check_saved_calibration_pose()
 
     @Slot()
     def _zero_all(self) -> None:
-        if (
-            not self.motor_connected
-            or self.calibration_active
-            or self.calibration_returning
-            or self.follow_active
-        ):
+        if not self.motor_connected or self.follow_active or self.manual_calibration_start:
             self._show_error(
-                "Ligue aos motores e pare a calibração/seguimento antes de definir os zeros."
+                "Ligue os motores e pare seguimento/captura antes de definir os zeros."
             )
             return
         answer = QMessageBox.question(
@@ -1490,18 +1500,27 @@ class RobotWindow(QMainWindow):
         if answer == QMessageBox.StandardButton.Yes:
             self.zero_requested.emit()
             self.config["calibration"] = None
+            self.config["manual_calibration"] = {
+                "columns": {},
+                "pose_encoder_deg": None,
+                "setup": None,
+            }
             self.calibration_data = None
+            self.calibration_columns = {}
+            self._update_calibration_values()
+            self.manual_calibration_pose_encoder_deg = None
+            self.manual_calibration_setup = None
             self.calibration_valid = False
             self._schedule_config_save()
-            self.calibration_status.setText("Calibração: necessária após alterar o zero")
+            self.calibration_status.setText("Calibração manual necessária após alterar o zero.")
             self.follow_button.setEnabled(False)
             for panel in self.motor_panels.values():
                 panel.target.setValue(0.0)
 
     @Slot(int)
     def _confirm_torque_off(self, dxl_id: int) -> None:
-        if self.calibration_active or self.calibration_returning or self.follow_active:
-            self._show_error("Pare a calibração/seguimento antes de desligar torque.")
+        if self.follow_active or self.manual_calibration_start:
+            self._show_error("Pare seguimento/captura antes de desligar torque.")
             return
         answer = QMessageBox.warning(
             self,
@@ -1527,10 +1546,9 @@ class RobotWindow(QMainWindow):
     @Slot()
     def _toggle_camera(self) -> None:
         if self.camera_worker is not None and self.camera_worker.isRunning():
-            if self.calibration_active:
-                self._abort_calibration("Câmara parada durante a calibração.")
             if self.follow_active:
                 self._stop_follow()
+            self.manual_calibration_start = None
             self.camera_worker.requestInterruption()
             if not self.camera_worker.wait(5000):
                 self._show_error("A câmara ainda não terminou de fechar.")
@@ -1571,8 +1589,7 @@ class RobotWindow(QMainWindow):
         self.camera_button.setText("Iniciar câmara")
         if self.follow_active:
             self._stop_follow()
-        if self.calibration_active:
-            self._abort_calibration("Câmara desligada durante a calibração.")
+        self.manual_calibration_start = None
         self._refresh_action_buttons()
 
     @Slot(str)
@@ -1585,24 +1602,7 @@ class RobotWindow(QMainWindow):
         self.status_label.setStyleSheet("color:#b00020;")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.calibration_active:
-            self._abort_calibration("Fecho pedido; a regressar à pose inicial.")
-            QMessageBox.information(
-                self,
-                "Calibração interrompida",
-                "A calibração foi interrompida e foi pedido o regresso à pose inicial. "
-                "Confirme que o braço parou antes de fechar a aplicação.",
-            )
-            event.ignore()
-            return
-        if self.calibration_returning:
-            QMessageBox.information(
-                self,
-                "A aguardar regresso",
-                "Aguarde os motores regressarem à pose inicial antes de fechar.",
-            )
-            event.ignore()
-            return
+        self.manual_calibration_start = None
         if self.follow_active:
             self._stop_follow()
 

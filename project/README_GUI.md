@@ -46,26 +46,29 @@ motores estão assumidos como `1, 2, 3, 4`.
 ## Configuração e calibração
 
 As opções de câmara, caminho do modelo, porta, baud rate, passo manual e dados
-de calibração são guardados automaticamente em `robot_config.json`, junto à
-aplicação.
+de calibração manual são guardados automaticamente em `robot_config.json`,
+junto à aplicação.
 
 O caminho predefinido do modelo é `face_landmarker.task`. Se o ficheiro não
-existir, a aplicação tenta descarregá-lo automaticamente na primeira vez que a
-câmara é iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.
+existir, a aplicação tenta descarregá-lo automaticamente quando a câmara é
+iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.
 
-1. Ligue os motores e a câmara; mantenha o rosto visível e imóvel.
-2. Apoie mecanicamente o braço e mantenha pessoas fora da zona de movimento.
-3. Clique **Calibrar motores**. O programa mantém a pose atual, testa cada motor
-   individualmente com um movimento de 2° e regressa à pose inicial.
-4. A aplicação calcula o efeito de cada motor na posição do centro facial,
-   escolhe os dois eixos mais independentes e guarda a calibração no JSON.
-5. Clique **Iniciar seguimento** para centrar o rosto. Se o rosto deixar de ser
-   detetado, o robô deixa de receber novos alvos e mantém a última posição.
+1. Ligue os motores e a câmara e mantenha o rosto visível.
+2. Ponha o robô e a pessoa na pose/distância desejadas para o seguimento.
+3. Escolha um ID e clique **Registar antes**. Mova esse motor pelos controlos
+   manuais pelo menos 4° (máximo 15°), sem mexer nos outros motores nem na cabeça.
+4. Quando o movimento parar, clique **Registar efeito**. A aplicação calcula a
+   alteração X/Y/Z por grau e guarda a medição automaticamente.
+5. Regresse manualmente à pose de referência e repita para cada motor. A aplicação
+   escolhe os três eixos mais independentes; o quarto fica fixo.
+6. Quando indicar que a calibração XYZ está pronta e a pose de referência foi
+   recuperada, clique **Iniciar seguimento**. Se perder o rosto, o robô mantém
+   a última pose.
 
-A calibração local usa o erro do ponto médio dos olhos em relação ao alvo
-definido na imagem e depende da pose do braço, da câmara e da distância do rosto.
-Se a pose, a porta, o baud rate ou a origem da câmara mudar, será necessário
-calibrar novamente.
+X/Y vêm do ponto médio dos olhos face ao alvo do notebook; Z é estimado pela
+separação aparente entre os olhos (alvo de 20% da largura da imagem). Z é relativo,
+não uma distância métrica. A calibração depende da pose do braço, da câmara e da
+distância do rosto; se estas condições ou a porta/modelo mudarem, calibre novamente.
 
 ## Controlos e avisos
 
@@ -73,9 +76,9 @@ calibrar novamente.
   com **Definir zero na pose atual**. Redefinir os zeros invalida a calibração.
 - O limite inicial de movimento é ±30° relativo ao zero e o passo manual começa
   em 2°. Estes valores não substituem limites mecânicos.
-- A calibração ativa torque nos quatro motores para manter a pose enquanto
-  testa uma junta. O seguimento automático controla dois eixos; os restantes
-  mantêm a pose.
+- A calibração não move os motores automaticamente: o operador usa os controlos
+  manuais e regista as medições.
+- O seguimento automático controla três motores; o quarto mantém a pose.
 - Desligar torque ou fechar a aplicação pode fazer o braço ceder sob gravidade.
   Apoie-o mecanicamente durante os testes; esta aplicação não substitui uma
   paragem de emergência física.
