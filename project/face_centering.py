@@ -62,6 +62,7 @@ RIGHT_EYE_IDX = 263
 
 POSITION_GAINS = {"kp": 180, "kd": 0}
 WATCHDOG_MS = 1000
+PWM_LIMIT_DUTY = 1.0  # fração do PWM (1.0 = 100%) — teto de saída do controlador de posição
 
 
 class CameraWorker(QThread):
@@ -216,6 +217,12 @@ class MotorWorker(QObject):
                 bus.set_mode(dxl_id, MODE["POSITION"])
                 bus.set_position_gains(dxl_id, **POSITION_GAINS)
                 bus.no_profile(dxl_id)
+                # Dar ao controlador de posição autoridade de saída para vencer
+                # a gravidade (o PWM_LIMIT em EEPROM pode ter ficado baixo de
+                # sessões anteriores; por omissão os motores estavam a 30%).
+                bus.set_pwm_limit(dxl_id, PWM_LIMIT_DUTY)
+                bus.command_pwm(dxl_id, PWM_LIMIT_DUTY)
+                bus.clear_bus_watchdog(dxl_id)  # recuperar de um disparo anterior
                 q = bus.read_position(dxl_id)
                 bus.command_position(dxl_id, q)   # objetivo = posição atual (sem salto)
                 bus.set_bus_watchdog(dxl_id, WATCHDOG_MS)
@@ -245,11 +252,25 @@ class MotorWorker(QObject):
         if self.bus is None:
             return
         try:
+            from dxl_bus import ADDR
+
             states = self.bus.read_states(self.ids)
-            snapshot = {
-                dxl_id: math.degrees(states[dxl_id][0] - self.zero[dxl_id])
-                for dxl_id in self.ids
-            }
+            snapshot = {}
+            for dxl_id in self.ids:
+                rel = math.degrees(states[dxl_id][0] - self.zero[dxl_id])
+                try:
+                    torque = bool(self.bus.read(dxl_id, ADDR["TORQUE_ENABLE"], 1, signed=False))
+                except Exception:
+                    torque = None
+                try:
+                    hw_error = self.bus.hardware_error(dxl_id)
+                except Exception:
+                    hw_error = None
+                snapshot[dxl_id] = {
+                    "position_deg": rel,
+                    "torque": torque,
+                    "hw_error": hw_error,
+                }
             self.states_ready.emit(snapshot)
         except Exception as exc:
             self.error.emit(f"Leitura do barramento falhou: {exc}")
@@ -268,9 +289,18 @@ class MotorWorker(QObject):
         eps = 2 * math.pi / 4096
         target = max(-math.pi + eps, min(math.pi - eps, target))
         try:
+            from dxl_bus import ADDR
+
+            torque = bool(
+                self.bus.read(dxl_id, ADDR["TORQUE_ENABLE"], 1, signed=False)
+            )
             self.bus.clear_bus_watchdog(dxl_id)
             self.bus.command_position(dxl_id, target)
             self.bus.set_bus_watchdog(dxl_id, WATCHDOG_MS)
+            if not torque:
+                # O watchdog (ou outra causa) pode ter desligado o torque;
+                # volta a ligá-lo depois de escrever o objetivo, sem salto.
+                self.bus.torque(dxl_id, True)
         except Exception as exc:
             self.error.emit(f"Falha ao mover ID {dxl_id}: {exc}")
 
@@ -309,7 +339,10 @@ class MainWindow(QMainWindow):
 
         self.camera_worker = None
         self.motor_connected = False
-        self.positions = {}          # id -> posição relativa (graus)
+        self.positions = {}          # id -> posição relativa real (graus)
+        self.manual_targets = {}     # id -> alvo manual acumulado (graus)
+        self.torque_states = {}      # id -> bool|None
+        self.hw_errors = {}          # id -> int|None
         self.follow_active = False
         self.follow_targets = {}     # id -> alvo relativo (graus)
         self.latest_error = None     # (error_x, error_y) ou None
@@ -572,17 +605,34 @@ class MainWindow(QMainWindow):
         if not connected:
             self._stop_follow()
             self.positions = {}
+            self.manual_targets = {}
+            self.torque_states = {}
+            self.hw_errors = {}
         self._refresh_buttons()
 
     @Slot(object)
     def _on_states(self, states: dict) -> None:
-        self.positions = states
-        for dxl_id, (label, _minus, _plus) in self.jog_buttons.items():
-            if dxl_id in states:
-                label.setText(f"ID {dxl_id}: {states[dxl_id]:+.1f}°")
-            else:
-                label.setText(f"ID {dxl_id}: —")
+        self.positions = {dxl_id: d["position_deg"] for dxl_id, d in states.items()}
+        self.torque_states = {dxl_id: d["torque"] for dxl_id, d in states.items()}
+        self.hw_errors = {dxl_id: d["hw_error"] for dxl_id, d in states.items()}
+        self._update_motor_labels()
         self._refresh_buttons()
+
+    def _update_motor_labels(self) -> None:
+        for dxl_id, (label, _minus, _plus) in self.jog_buttons.items():
+            if dxl_id not in self.positions:
+                label.setText(f"ID {dxl_id}: —")
+                continue
+            real = self.positions[dxl_id]
+            target = self.manual_targets.get(dxl_id, real)
+            torque = self.torque_states.get(dxl_id)
+            hw = self.hw_errors.get(dxl_id)
+            parts = [f"ID {dxl_id}: alvo {target:+.1f}° / real {real:+.1f}°"]
+            if torque is False:
+                parts.append("TORQUE OFF!")
+            if hw:
+                parts.append(f"HW_ERR {hw}")
+            label.setText("  ".join(parts))
 
     def _jog(self, dxl_id: int, direction: int) -> None:
         if not self.motor_connected:
@@ -591,13 +641,20 @@ class MainWindow(QMainWindow):
         if self.follow_active:
             self._show_error("Para a centragem antes de mover manualmente.")
             return
-        base = self.positions.get(dxl_id)
-        if base is None:
+        if dxl_id not in self.positions:
             self._show_error(f"Motor ID {dxl_id} não detetado.")
             return
+        base = self.manual_targets.get(dxl_id)
+        if base is None:
+            base = self.positions[dxl_id]
         target = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, base + direction * MANUAL_STEP_DEG))
+        if abs(target - base) < 1e-6:
+            self._set_status(f"ID {dxl_id}: limite atingido (±{SOFT_LIMIT_DEG:.0f}°).")
+            return
+        self.manual_targets[dxl_id] = target
         self.move_requested.emit(dxl_id, target)
-        self.positions[dxl_id] = target
+        self._set_status(f"ID {dxl_id}: alvo {target:+.1f}° relativo ao zero.")
+        self._update_motor_labels()
 
     # ---------------------------------------------------------------- follow
     def _toggle_follow(self) -> None:
