@@ -58,6 +58,8 @@ SOFT_LIMIT_DEG = 30.0
 MAX_RELATIVE_LIMIT_DEG = 180.0
 PROFILE_VELOCITY = 10
 PROFILE_ACCELERATION = 5
+PROFILE_VELOCITY_UNIT_DEG_S = 0.229 * 6.0
+PROFILE_ACCELERATION_UNIT_DEG_S2 = 21.4577
 CALIBRATION_MIN_DELTA_DEG = 4.0
 CALIBRATION_MAX_DELTA_DEG = 15.0
 CALIBRATION_MIN_FEATURE_DELTA = 0.005
@@ -70,6 +72,16 @@ TARGET_EYE_SEPARATION_FRAC = 0.20
 
 DEFAULT_MOTOR_LIMITS = {
     dxl_id: (-SOFT_LIMIT_DEG, SOFT_LIMIT_DEG) for dxl_id in MOTOR_IDS
+}
+DEFAULT_MOTOR_SETTINGS = {
+    dxl_id: {
+        "center_offset_deg": 0.0,
+        "direction": 1,
+        "max_velocity_deg_s": PROFILE_VELOCITY * PROFILE_VELOCITY_UNIT_DEG_S,
+        "max_acceleration_deg_s2": PROFILE_ACCELERATION
+        * PROFILE_ACCELERATION_UNIT_DEG_S2,
+    }
+    for dxl_id in MOTOR_IDS
 }
 
 
@@ -105,6 +117,55 @@ def serialize_motor_limits(
     }
 
 
+def normalize_motor_settings(configured) -> dict[int, dict]:
+    settings = {dxl_id: dict(value) for dxl_id, value in DEFAULT_MOTOR_SETTINGS.items()}
+    if not isinstance(configured, dict):
+        return settings
+    for dxl_id in MOTOR_IDS:
+        entry = configured.get(str(dxl_id), configured.get(dxl_id))
+        if not isinstance(entry, dict):
+            continue
+        try:
+            offset = float(entry.get("center_offset_deg", 0.0))
+            raw_direction = entry.get("direction", 1)
+            if isinstance(raw_direction, bool) or raw_direction not in (-1, 1):
+                continue
+            direction = int(raw_direction)
+            velocity = float(entry.get(
+                "max_velocity_deg_s",
+                DEFAULT_MOTOR_SETTINGS[dxl_id]["max_velocity_deg_s"],
+            ))
+            acceleration = float(entry.get(
+                "max_acceleration_deg_s2",
+                DEFAULT_MOTOR_SETTINGS[dxl_id]["max_acceleration_deg_s2"],
+            ))
+        except (TypeError, ValueError):
+            continue
+        if (
+            math.isfinite(offset)
+            and abs(offset) <= MAX_RELATIVE_LIMIT_DEG
+            and direction in (-1, 1)
+            and math.isfinite(velocity)
+            and PROFILE_VELOCITY_UNIT_DEG_S <= velocity <= 180.0
+            and math.isfinite(acceleration)
+            and PROFILE_ACCELERATION_UNIT_DEG_S2 <= acceleration <= 1000.0
+        ):
+            settings[dxl_id] = {
+                "center_offset_deg": offset,
+                "direction": direction,
+                "max_velocity_deg_s": velocity,
+                "max_acceleration_deg_s2": acceleration,
+            }
+    return settings
+
+
+def serialize_motor_settings(settings: dict[int, dict]) -> dict[str, dict]:
+    return {
+        str(dxl_id): dict(value)
+        for dxl_id, value in settings.items()
+    }
+
+
 DEFAULT_CONFIG = {
     "version": 1,
     "camera_source": "http://10.251.0.193:81/stream",
@@ -113,11 +174,13 @@ DEFAULT_CONFIG = {
     "baud": 1_000_000,
     "manual_step_deg": 2.0,
     "motor_limits": serialize_motor_limits(DEFAULT_MOTOR_LIMITS),
+    "motor_settings": serialize_motor_settings(DEFAULT_MOTOR_SETTINGS),
     "calibration": None,
     "manual_calibration": {
         "columns": {},
         "pose_encoder_deg": None,
         "setup": None,
+        "motor_directions": {str(i): 1 for i in MOTOR_IDS},
     },
 }
 
@@ -383,12 +446,15 @@ class MotorWorker(QObject):
     states_ready = Signal(object)
     finished = Signal()
 
-    def __init__(self, motor_limits=None):
+    def __init__(self, motor_limits=None, motor_settings=None):
         super().__init__()
         self.bus = None
         self.ids = MOTOR_IDS
         self.motor_limits = normalize_motor_limits(
             serialize_motor_limits(motor_limits or DEFAULT_MOTOR_LIMITS)
+        )
+        self.motor_settings = normalize_motor_settings(
+            serialize_motor_settings(motor_settings or DEFAULT_MOTOR_SETTINGS)
         )
         self.models: dict[int, int] = {}
         self.zero_positions: dict[int, float] = {}
@@ -401,6 +467,19 @@ class MotorWorker(QObject):
     @Slot(object)
     def set_motor_limits(self, motor_limits) -> None:
         self.motor_limits = normalize_motor_limits(motor_limits)
+
+    @Slot(object)
+    def set_motor_settings(self, motor_settings) -> None:
+        updated = normalize_motor_settings(motor_settings)
+        for dxl_id in self.ids:
+            if (
+                updated[dxl_id]["max_velocity_deg_s"]
+                != self.motor_settings[dxl_id]["max_velocity_deg_s"]
+                or updated[dxl_id]["max_acceleration_deg_s2"]
+                != self.motor_settings[dxl_id]["max_acceleration_deg_s2"]
+            ):
+                self.prepared.discard(dxl_id)
+        self.motor_settings = updated
 
     @Slot(str, int)
     def connect_bus(self, port_name: str, baud: int) -> None:
@@ -474,9 +553,15 @@ class MotorWorker(QObject):
 
             snapshot[dxl_id] = {
                 "model": self.bus.model_name(dxl_id),
-                "position_deg": math.degrees(q - self.zero_positions.get(dxl_id, q)),
+                "position_deg": self.motor_settings[dxl_id]["direction"] * (
+                    math.degrees(q - self.zero_positions.get(dxl_id, q))
+                    - self.motor_settings[dxl_id]["center_offset_deg"]
+                ),
                 "encoder_deg": math.degrees(q),
-                "velocity_deg_s": math.degrees(velocity),
+                "velocity_deg_s": (
+                    self.motor_settings[dxl_id]["direction"]
+                    * math.degrees(velocity)
+                ),
                 "effort": effort_text,
                 "pwm_percent": pwm_raw * 100.0 / 885.0,
                 "torque": torque_enabled,
@@ -522,7 +607,12 @@ class MotorWorker(QObject):
 
         from dxl_bus import ADDR, MODE
 
-        target = self.zero_positions[dxl_id] + math.radians(relative_degrees)
+        settings = self.motor_settings[dxl_id]
+        physical_degrees = (
+            settings["center_offset_deg"]
+            + settings["direction"] * relative_degrees
+        )
+        target = self.zero_positions[dxl_id] + math.radians(physical_degrees)
         # Position mode on these motors is single-turn; reject, never wrap a goal.
         if target < -math.pi or target > math.pi - 2 * math.pi / 4096:
             self.error_occurred.emit(
@@ -548,8 +638,21 @@ class MotorWorker(QObject):
             if needs_setup:
                 self.bus.clear_bus_watchdog(dxl_id)
                 self.bus.set_bus_watchdog(dxl_id, 1000)
-                self.bus.write(dxl_id, ADDR["PROFILE_VEL"], 4, PROFILE_VELOCITY)
-                self.bus.write(dxl_id, ADDR["PROFILE_ACC"], 4, PROFILE_ACCELERATION)
+                profile_velocity = round(
+                    settings["max_velocity_deg_s"] / PROFILE_VELOCITY_UNIT_DEG_S
+                )
+                profile_acceleration = round(
+                    settings["max_acceleration_deg_s2"]
+                    / PROFILE_ACCELERATION_UNIT_DEG_S2
+                )
+                self.bus.write(
+                    dxl_id, ADDR["PROFILE_VEL"], 4,
+                    max(1, min(32767, profile_velocity)),
+                )
+                self.bus.write(
+                    dxl_id, ADDR["PROFILE_ACC"], 4,
+                    max(1, min(32767, profile_acceleration)),
+                )
             # Write the goal before enabling torque to reduce unexpected jumps.
             self.bus.command_position(dxl_id, target)
             if not torque:
@@ -623,18 +726,21 @@ class MotorPanel(QGroupBox):
     move_requested = Signal(int, float)
     torque_off_requested = Signal(int)
     limits_changed = Signal(int, float, float)
+    settings_changed = Signal(int, float, int, float, float)
 
     def __init__(
         self,
         dxl_id: int,
         step_control: QDoubleSpinBox,
         limits: tuple[float, float] = (-SOFT_LIMIT_DEG, SOFT_LIMIT_DEG),
+        settings: dict | None = None,
         parent=None,
     ):
         super().__init__(f"Motor ID {dxl_id}", parent)
         self.dxl_id = dxl_id
         self.step_control = step_control
         self._updating_limits = False
+        self._updating_settings = False
         self.target = QDoubleSpinBox()
         self.target.setRange(*limits)
         self.target.setDecimals(1)
@@ -650,6 +756,43 @@ class MotorPanel(QGroupBox):
         self.set_limits(*limits)
         self.minimum_limit.editingFinished.connect(self._publish_limits)
         self.maximum_limit.editingFinished.connect(self._publish_limits)
+        settings = settings or DEFAULT_MOTOR_SETTINGS[dxl_id]
+        self.center_offset = QDoubleSpinBox()
+        self.center_offset.setRange(-MAX_RELATIVE_LIMIT_DEG, MAX_RELATIVE_LIMIT_DEG)
+        self.center_offset.setDecimals(1)
+        self.center_offset.setSingleStep(1.0)
+        self.center_offset.setSuffix("°")
+        self.center_offset.setToolTip(
+            "Deslocamento do centro lógico face ao zero lido quando os motores ligam."
+        )
+        self.direction_combo = QComboBox()
+        self.direction_combo.addItem("Normal", 1)
+        self.direction_combo.addItem("Invertida", -1)
+        self.direction_combo.setToolTip(
+            "Inverte o sentido lógico do motor; altera o sinal da calibração visual."
+        )
+        self.max_velocity = QDoubleSpinBox()
+        self.max_velocity.setRange(PROFILE_VELOCITY_UNIT_DEG_S, 180.0)
+        self.max_velocity.setDecimals(2)
+        self.max_velocity.setSingleStep(1.0)
+        self.max_velocity.setSuffix("°/s")
+        self.max_velocity.setToolTip(
+            "Velocidade máxima configurada no perfil de movimento do Dynamixel."
+        )
+        self.max_acceleration = QDoubleSpinBox()
+        self.max_acceleration.setRange(
+            PROFILE_ACCELERATION_UNIT_DEG_S2, 1000.0
+        )
+        self.max_acceleration.setDecimals(1)
+        self.max_acceleration.setSingleStep(5.0)
+        self.max_acceleration.setSuffix("°/s²")
+        self.max_acceleration.setToolTip(
+            "Aceleração máxima configurada no perfil de movimento do Dynamixel."
+        )
+        self.set_settings(settings)
+        for control in (self.center_offset, self.max_velocity, self.max_acceleration):
+            control.editingFinished.connect(self._publish_settings)
+        self.direction_combo.currentIndexChanged.connect(self._publish_settings)
 
         self.model_label = QLabel("Modelo: —")
         self.position_label = QLabel("Posição relativa: —")
@@ -695,11 +838,25 @@ class MotorPanel(QGroupBox):
         layout.addLayout(target_row)
 
         limits_row = QHBoxLayout()
-        limits_row.addWidget(QLabel("Limites relativos ao zero — mín.:"))
+        limits_row.addWidget(QLabel("Swing — mín.:"))
         limits_row.addWidget(self.minimum_limit)
         limits_row.addWidget(QLabel("máx.:"))
         limits_row.addWidget(self.maximum_limit)
         layout.addLayout(limits_row)
+
+        settings_row = QHBoxLayout()
+        settings_row.addWidget(QLabel("Centro/offset:"))
+        settings_row.addWidget(self.center_offset)
+        settings_row.addWidget(QLabel("Direção:"))
+        settings_row.addWidget(self.direction_combo)
+        layout.addLayout(settings_row)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Velocidade máx.:"))
+        speed_row.addWidget(self.max_velocity)
+        speed_row.addWidget(QLabel("Aceleração máx.:"))
+        speed_row.addWidget(self.max_acceleration)
+        layout.addLayout(speed_row)
 
         jog_row = QHBoxLayout()
         jog_row.addWidget(move_minus)
@@ -725,6 +882,33 @@ class MotorPanel(QGroupBox):
     def set_limits_enabled(self, enabled: bool) -> None:
         self.minimum_limit.setEnabled(enabled)
         self.maximum_limit.setEnabled(enabled)
+        self.center_offset.setEnabled(enabled)
+        self.direction_combo.setEnabled(enabled)
+        self.max_velocity.setEnabled(enabled)
+        self.max_acceleration.setEnabled(enabled)
+
+    def set_settings(self, settings: dict) -> None:
+        self._updating_settings = True
+        try:
+            self.center_offset.setValue(settings["center_offset_deg"])
+            self.direction_combo.setCurrentIndex(
+                self.direction_combo.findData(settings["direction"])
+            )
+            self.max_velocity.setValue(settings["max_velocity_deg_s"])
+            self.max_acceleration.setValue(settings["max_acceleration_deg_s2"])
+        finally:
+            self._updating_settings = False
+
+    def _publish_settings(self, *_args) -> None:
+        if self._updating_settings:
+            return
+        self.settings_changed.emit(
+            self.dxl_id,
+            self.center_offset.value(),
+            int(self.direction_combo.currentData()),
+            self.max_velocity.value(),
+            self.max_acceleration.value(),
+        )
 
     def _publish_limits(self) -> None:
         if self._updating_limits:
@@ -767,6 +951,7 @@ class RobotWindow(QMainWindow):
     disconnect_requested = Signal()
     move_requested = Signal(int, float)
     motor_limits_changed = Signal(object)
+    motor_settings_changed = Signal(object)
     zero_requested = Signal()
     torque_off_requested = Signal(int)
     shutdown_requested = Signal()
@@ -779,6 +964,8 @@ class RobotWindow(QMainWindow):
         self.config = self.config_store.data
         self.motor_limits = normalize_motor_limits(self.config.get("motor_limits"))
         self.config["motor_limits"] = serialize_motor_limits(self.motor_limits)
+        self.motor_settings = normalize_motor_settings(self.config.get("motor_settings"))
+        self.config["motor_settings"] = serialize_motor_settings(self.motor_settings)
         self.camera_worker = None
         self.motor_connected = False
         self.motor_states = {}
@@ -793,10 +980,32 @@ class RobotWindow(QMainWindow):
         }
         self.manual_calibration_pose_encoder_deg = manual_cal.get("pose_encoder_deg")
         self.manual_calibration_setup = manual_cal.get("setup")
+        raw_calibration_directions = manual_cal.get(
+            "motor_directions", {str(i): 1 for i in MOTOR_IDS}
+        )
+        self.manual_calibration_motor_directions = (
+            raw_calibration_directions
+            if isinstance(raw_calibration_directions, dict)
+            else {}
+        )
+        if not self._calibration_directions_match(
+            self.manual_calibration_motor_directions
+        ):
+            self.calibration_columns = {}
+            self.calibration_data = None
+            self.config["calibration"] = None
+            self.manual_calibration_pose_encoder_deg = None
+            self.manual_calibration_setup = None
+            self.manual_calibration_motor_directions = self._current_motor_directions()
+            self.config["manual_calibration"] = {
+                "columns": {},
+                "pose_encoder_deg": None,
+                "setup": None,
+                "motor_directions": self.manual_calibration_motor_directions,
+            }
         self.manual_calibration_start = None
         self.follow_active = False
         self.follow_targets = {}
-        self._refreshing_calibration_controls = False
         self.calibration_coefficient_controls = {}
         self.calibration_row_status = {}
 
@@ -809,12 +1018,13 @@ class RobotWindow(QMainWindow):
         self.follow_timer.timeout.connect(self._follow_tick)
 
         self.motor_thread = QThread(self)
-        self.motor_worker = MotorWorker(self.motor_limits)
+        self.motor_worker = MotorWorker(self.motor_limits, self.motor_settings)
         self.motor_worker.moveToThread(self.motor_thread)
         self.connect_requested.connect(self.motor_worker.connect_bus)
         self.disconnect_requested.connect(self.motor_worker.disconnect_bus)
         self.move_requested.connect(self.motor_worker.move_motor)
         self.motor_limits_changed.connect(self.motor_worker.set_motor_limits)
+        self.motor_settings_changed.connect(self.motor_worker.set_motor_settings)
         self.zero_requested.connect(self.motor_worker.zero_all)
         self.torque_off_requested.connect(self.motor_worker.torque_off_motor)
         self.shutdown_requested.connect(self.motor_worker.shutdown)
@@ -923,8 +1133,9 @@ class RobotWindow(QMainWindow):
             "X/Y usam o ponto médio dos olhos; Z usa a separação aparente entre eles. "
             "Escolhe um motor, regista a pose, move-o manualmente 4–15° e regista "
             "o efeito. Repete para os quatro; regressa à pose de referência entre medições. "
-            "A tabela mostra o efeito por grau (não um desvio fixo) e permite ajustar "
-            "os coeficientes. O seguimento usa os três motores mais independentes."
+            "Os coeficientes X/Y/Z são calculados automaticamente e apresentados "
+            "apenas para consulta. "
+            "A configuração mecânica de cada motor está nos respetivos painéis."
         )
         instructions.setWordWrap(True)
         calibration_layout.addWidget(instructions)
@@ -964,12 +1175,7 @@ class RobotWindow(QMainWindow):
                 control.setToolTip(
                     "Efeito estimado neste eixo da imagem por grau de rotação do motor."
                 )
-                control.valueChanged.connect(
-                    lambda value, motor=dxl_id, component=axis:
-                    self._on_calibration_coefficient_changed(
-                        motor, component, value
-                    )
-                )
+                control.setEnabled(False)
                 coefficients.addWidget(control, row, axis + 1)
                 self.calibration_coefficient_controls[dxl_id].append(control)
             status = QLabel("Por configurar")
@@ -1000,9 +1206,15 @@ class RobotWindow(QMainWindow):
         motor_layout = QVBoxLayout(motor_container)
         self.motor_panels = {}
         for dxl_id in MOTOR_IDS:
-            panel = MotorPanel(dxl_id, self.step_control, self.motor_limits[dxl_id])
+            panel = MotorPanel(
+                dxl_id,
+                self.step_control,
+                self.motor_limits[dxl_id],
+                self.motor_settings[dxl_id],
+            )
             panel.move_requested.connect(self._manual_move)
             panel.limits_changed.connect(self._update_motor_limits)
+            panel.settings_changed.connect(self._update_motor_settings)
             panel.torque_off_requested.connect(self._confirm_torque_off)
             motor_layout.addWidget(panel)
             self.motor_panels[dxl_id] = panel
@@ -1075,6 +1287,7 @@ class RobotWindow(QMainWindow):
             baud=int(self.baud_combo.currentData()),
             manual_step_deg=float(self.step_control.value()),
             motor_limits=serialize_motor_limits(self.motor_limits),
+            motor_settings=serialize_motor_settings(self.motor_settings),
         )
         try:
             self.config_store.save()
@@ -1140,6 +1353,54 @@ class RobotWindow(QMainWindow):
             normalize_motor_limits(clean_limits)
         )
 
+        raw_settings = config.get("motor_settings")
+        if not isinstance(raw_settings, dict):
+            raise ValueError("A configuração dos motores é inválida.")
+        clean_settings = {}
+        for key, entry in raw_settings.items():
+            try:
+                dxl_id = int(key)
+            except (TypeError, ValueError):
+                raise ValueError(f"ID de motor inválido nas definições: {key}.") from None
+            if dxl_id not in MOTOR_IDS or not isinstance(entry, dict):
+                raise ValueError(f"Definições inválidas para o motor {key}.")
+            defaults = DEFAULT_MOTOR_SETTINGS[dxl_id]
+            try:
+                offset = float(entry.get("center_offset_deg", defaults["center_offset_deg"]))
+                direction = entry.get("direction", defaults["direction"])
+                velocity = float(entry.get(
+                    "max_velocity_deg_s", defaults["max_velocity_deg_s"]
+                ))
+                acceleration = float(entry.get(
+                    "max_acceleration_deg_s2",
+                    defaults["max_acceleration_deg_s2"],
+                ))
+            except (TypeError, ValueError):
+                raise ValueError(f"Definições inválidas para o motor {key}.") from None
+            if (
+                isinstance(direction, bool)
+                or direction not in (-1, 1)
+                or not math.isfinite(offset)
+                or abs(offset) > MAX_RELATIVE_LIMIT_DEG
+                or not math.isfinite(velocity)
+                or not PROFILE_VELOCITY_UNIT_DEG_S <= velocity <= 180.0
+                or not math.isfinite(acceleration)
+                or not PROFILE_ACCELERATION_UNIT_DEG_S2 <= acceleration <= 1000.0
+            ):
+                raise ValueError(f"Definições fora dos limites para o motor {key}.")
+            clean_settings[str(dxl_id)] = {
+                "center_offset_deg": offset,
+                "direction": int(direction),
+                "max_velocity_deg_s": velocity,
+                "max_acceleration_deg_s2": acceleration,
+            }
+        normalized_settings = normalize_motor_settings(clean_settings)
+        config["motor_settings"] = serialize_motor_settings(normalized_settings)
+        imported_directions = {
+            str(dxl_id): normalized_settings[dxl_id]["direction"]
+            for dxl_id in MOTOR_IDS
+        }
+
         manual = config.get("manual_calibration")
         if not isinstance(manual, dict):
             raise ValueError("Os dados de calibração manual são inválidos.")
@@ -1175,6 +1436,20 @@ class RobotWindow(QMainWindow):
             if not all(math.isfinite(value) for value in pose.values()):
                 raise ValueError("A pose de calibração contém valores inválidos.")
 
+        raw_directions = manual.get(
+            "motor_directions", {str(dxl_id): 1 for dxl_id in MOTOR_IDS}
+        )
+        if not isinstance(raw_directions, dict):
+            raise ValueError("As direções associadas à calibração são inválidas.")
+        calibration_directions = {}
+        for dxl_id in MOTOR_IDS:
+            direction = raw_directions.get(
+                str(dxl_id), raw_directions.get(dxl_id)
+            )
+            if isinstance(direction, bool) or direction not in (-1, 1):
+                raise ValueError("Falta a direção calibrada de um motor.")
+            calibration_directions[str(dxl_id)] = int(direction)
+
         setup = manual.get("setup")
         if setup is not None:
             if (
@@ -1190,6 +1465,7 @@ class RobotWindow(QMainWindow):
             "columns": columns,
             "pose_encoder_deg": pose,
             "setup": setup,
+            "motor_directions": calibration_directions,
         }
 
         calibration = config.get("calibration")
@@ -1200,6 +1476,32 @@ class RobotWindow(QMainWindow):
                 valid_calibration = False
             if not valid_calibration:
                 raise ValueError("Os dados de calibração XYZ são inválidos.")
+            raw_directions = calibration.get(
+                "motor_directions", {str(dxl_id): 1 for dxl_id in MOTOR_IDS}
+            )
+            if not isinstance(raw_directions, dict):
+                raise ValueError("As direções da calibração XYZ são inválidas.")
+            try:
+                matches_directions = all(
+                    raw_directions.get(
+                        str(dxl_id), raw_directions.get(dxl_id)
+                    )
+                    == imported_directions[str(dxl_id)]
+                    for dxl_id in MOTOR_IDS
+                )
+            except (TypeError, ValueError):
+                matches_directions = False
+            if not matches_directions:
+                config["calibration"] = None
+
+        if calibration_directions != imported_directions:
+            config["manual_calibration"] = {
+                "columns": {},
+                "pose_encoder_deg": None,
+                "setup": None,
+                "motor_directions": imported_directions,
+            }
+            config["calibration"] = None
         return config
 
     @Slot()
@@ -1267,6 +1569,7 @@ class RobotWindow(QMainWindow):
         self.config.clear()
         self.config.update(imported)
         self.motor_limits = normalize_motor_limits(imported["motor_limits"])
+        self.motor_settings = normalize_motor_settings(imported["motor_settings"])
         self.camera_source.setText(imported["camera_source"])
         self.model_path.setText(imported["model_path"])
         self.port_combo.setCurrentText(imported["serial_port"])
@@ -1276,7 +1579,11 @@ class RobotWindow(QMainWindow):
         self.step_control.setValue(imported["manual_step_deg"])
         for dxl_id, panel in self.motor_panels.items():
             panel.set_limits(*self.motor_limits[dxl_id])
+            panel.set_settings(self.motor_settings[dxl_id])
         self.motor_limits_changed.emit(serialize_motor_limits(self.motor_limits))
+        self.motor_settings_changed.emit(
+            serialize_motor_settings(self.motor_settings)
+        )
 
         manual = imported["manual_calibration"]
         self.calibration_columns = {
@@ -1285,6 +1592,7 @@ class RobotWindow(QMainWindow):
         }
         self.manual_calibration_pose_encoder_deg = manual["pose_encoder_deg"]
         self.manual_calibration_setup = manual["setup"]
+        self.manual_calibration_motor_directions = manual["motor_directions"]
         self.manual_calibration_start = None
         self.calibration_data = imported["calibration"]
         self.calibration_valid = False
@@ -1314,42 +1622,44 @@ class RobotWindow(QMainWindow):
             "baud": int(self.baud_combo.currentData()),
         }
 
+    def _current_motor_directions(self) -> dict[str, int]:
+        return {
+            str(dxl_id): self.motor_settings[dxl_id]["direction"]
+            for dxl_id in MOTOR_IDS
+        }
+
+    def _calibration_directions_match(self, directions) -> bool:
+        if not isinstance(directions, dict):
+            return False
+        for dxl_id in MOTOR_IDS:
+            direction = directions.get(str(dxl_id), directions.get(dxl_id))
+            if (
+                isinstance(direction, bool)
+                or direction not in (-1, 1)
+                or direction != self.motor_settings[dxl_id]["direction"]
+            ):
+                return False
+        return True
+
     def _update_calibration_values(self) -> None:
         degrees_to_radians = math.pi / 180.0
-        self._refreshing_calibration_controls = True
-        try:
-            for dxl_id in MOTOR_IDS:
-                configured = dxl_id in self.calibration_columns
-                values = self.calibration_columns.get(dxl_id, (0.0, 0.0, 0.0))
-                for control, value in zip(
-                    self.calibration_coefficient_controls[dxl_id], values
-                ):
-                    control.setValue(value * degrees_to_radians * 100.0)
-                self.calibration_row_status[dxl_id].setText(
-                    "Configurado" if configured else "Por configurar"
-                )
-        finally:
-            self._refreshing_calibration_controls = False
-
-    def _on_calibration_coefficient_changed(
-        self, dxl_id: int, axis: int, display_value: float
-    ) -> None:
-        if self._refreshing_calibration_controls:
-            return
-        column = list(self.calibration_columns.get(dxl_id, (0.0, 0.0, 0.0)))
-        column[axis] = float(display_value) * 180.0 / (math.pi * 100.0)
-        self.calibration_columns[dxl_id] = tuple(column)
-        self._update_calibration_values()
-        self._persist_manual_calibration()
-        self._rebuild_calibration()
-        self._save_config()
-        self._refresh_action_buttons()
+        for dxl_id in MOTOR_IDS:
+            configured = dxl_id in self.calibration_columns
+            values = self.calibration_columns.get(dxl_id, (0.0, 0.0, 0.0))
+            for control, value in zip(
+                self.calibration_coefficient_controls[dxl_id], values
+            ):
+                control.setValue(value * degrees_to_radians * 100.0)
+            self.calibration_row_status[dxl_id].setText(
+                "Configurado" if configured else "Por configurar"
+            )
 
     def _persist_manual_calibration(self) -> None:
         self.config["manual_calibration"] = {
             "columns": {str(i): list(col) for i, col in self.calibration_columns.items()},
             "pose_encoder_deg": self.manual_calibration_pose_encoder_deg,
             "setup": self.manual_calibration_setup,
+            "motor_directions": self.manual_calibration_motor_directions,
         }
 
     def _update_motor_limits(
@@ -1378,6 +1688,63 @@ class RobotWindow(QMainWindow):
         panel.set_limits(minimum, maximum)
         self._save_config()
 
+    def _update_motor_settings(
+        self,
+        dxl_id: int,
+        center_offset: float,
+        direction: int,
+        max_velocity: float,
+        max_acceleration: float,
+    ) -> None:
+        panel = self.motor_panels[dxl_id]
+        previous = self.motor_settings[dxl_id]
+        if self.follow_active or self.manual_calibration_start is not None:
+            panel.set_settings(previous)
+            self._show_error("Pare seguimento/captura antes de alterar os motores.")
+            return
+        if (
+            not math.isfinite(center_offset)
+            or abs(center_offset) > MAX_RELATIVE_LIMIT_DEG
+            or isinstance(direction, bool)
+            or direction not in (-1, 1)
+            or not math.isfinite(max_velocity)
+            or not PROFILE_VELOCITY_UNIT_DEG_S <= max_velocity <= 180.0
+            or not math.isfinite(max_acceleration)
+            or not PROFILE_ACCELERATION_UNIT_DEG_S2 <= max_acceleration <= 1000.0
+        ):
+            panel.set_settings(previous)
+            self._show_error(f"Definições inválidas para o motor {dxl_id}.")
+            return
+
+        updated = {
+            "center_offset_deg": center_offset,
+            "direction": direction,
+            "max_velocity_deg_s": max_velocity,
+            "max_acceleration_deg_s2": max_acceleration,
+        }
+        direction_changed = previous["direction"] != direction
+        self.motor_settings[dxl_id] = updated
+        panel.set_settings(updated)
+        self.config["motor_settings"] = serialize_motor_settings(
+            self.motor_settings
+        )
+        self.motor_settings_changed.emit(self.config["motor_settings"])
+
+        if direction_changed:
+            if dxl_id in self.calibration_columns:
+                self.calibration_columns[dxl_id] = tuple(
+                    -value for value in self.calibration_columns[dxl_id]
+                )
+            self.manual_calibration_motor_directions = (
+                self._current_motor_directions()
+            )
+            self._persist_manual_calibration()
+            self._update_calibration_values()
+            self._rebuild_calibration()
+
+        self._save_config()
+        self._refresh_action_buttons()
+
     def _refresh_action_buttons(self) -> None:
         camera_ready = self._camera_is_running()
         face_stable = self.face_samples.is_stable()
@@ -1397,9 +1764,6 @@ class RobotWindow(QMainWindow):
             and not self.follow_active and sample_pending
         )
         self.calibration_motor_combo.setEnabled(not sample_pending and not self.follow_active)
-        for controls in self.calibration_coefficient_controls.values():
-            for control in controls:
-                control.setEnabled(not sample_pending and not self.follow_active)
         for panel in self.motor_panels.values():
             panel.set_limits_enabled(not sample_pending and not self.follow_active)
         self.follow_button.setText(
@@ -1465,6 +1829,11 @@ class RobotWindow(QMainWindow):
             calibration.get(key) == value
             for key, value in self._current_setup().items()
         )
+        setup_matches = setup_matches and self._calibration_directions_match(
+            calibration.get(
+                "motor_directions", {str(i): 1 for i in MOTOR_IDS}
+            )
+        )
         pose_matches = self._encoder_pose_matches(calibration.get("pose_encoder_deg"))
         self.calibration_valid = setup_matches and pose_matches
         if self.calibration_valid:
@@ -1496,12 +1865,24 @@ class RobotWindow(QMainWindow):
         motors = calibration.get("motors")
         jacobian = calibration.get("jacobian")
         pose = calibration.get("pose_encoder_deg")
+        directions = calibration.get("motor_directions")
         if (
             not isinstance(motors, list) or len(motors) != 3
             or len(set(motors)) != 3 or any(motor not in MOTOR_IDS for motor in motors)
             or not isinstance(jacobian, list) or len(jacobian) != 3
             or any(not isinstance(row, list) or len(row) != 3 for row in jacobian)
             or not isinstance(pose, dict)
+            or (
+                directions is not None
+                and (
+                    not isinstance(directions, dict)
+                    or any(
+                        isinstance(directions.get(str(i)), bool)
+                        or directions.get(str(i)) not in (-1, 1)
+                        for i in MOTOR_IDS
+                    )
+                )
+            )
             or any(not isinstance(calibration.get(k), str)
                    for k in ("camera_source", "model_path", "serial_port"))
             or not isinstance(calibration.get("baud"), int)
@@ -1561,6 +1942,9 @@ class RobotWindow(QMainWindow):
                     return
             self.manual_calibration_pose_encoder_deg = current_pose
             self.manual_calibration_setup = setup
+            self.manual_calibration_motor_directions = (
+                self._current_motor_directions()
+            )
             self.calibration_columns = {}
             self._update_calibration_values()
             self.calibration_data = None
@@ -1699,6 +2083,7 @@ class RobotWindow(QMainWindow):
         self.calibration_data = {
             "motors": list(triplet),
             "jacobian": jacobian,
+            "motor_directions": self._current_motor_directions(),
             "columns": {
                 str(i): list(column) for i, column in self.calibration_columns.items()
             },
@@ -1727,6 +2112,12 @@ class RobotWindow(QMainWindow):
     def _calibration_pose_matches(self) -> bool:
         calibration = self.config.get("calibration")
         if not self._calibration_schema_valid(calibration):
+            return False
+        if not self._calibration_directions_match(
+            calibration.get(
+                "motor_directions", {str(i): 1 for i in MOTOR_IDS}
+            )
+        ):
             return False
         if any(calibration.get(key) != value for key, value in self._current_setup().items()):
             return False
@@ -1838,9 +2229,14 @@ class RobotWindow(QMainWindow):
             return
 
         for index, dxl_id in enumerate(self.calibration_data["motors"]):
+            max_step = min(
+                FOLLOW_MAX_STEP_DEG,
+                self.motor_settings[dxl_id]["max_velocity_deg_s"]
+                * FOLLOW_PERIOD_MS / 1000.0,
+            )
             delta = max(
-                -FOLLOW_MAX_STEP_DEG,
-                min(FOLLOW_MAX_STEP_DEG, math.degrees(command[index])),
+                -max_step,
+                min(max_step, math.degrees(command[index])),
             )
             target = self.follow_targets[dxl_id] + delta
             minimum, maximum = self.motor_limits[dxl_id]
@@ -1936,12 +2332,16 @@ class RobotWindow(QMainWindow):
                 "columns": {},
                 "pose_encoder_deg": None,
                 "setup": None,
+                "motor_directions": self._current_motor_directions(),
             }
             self.calibration_data = None
             self.calibration_columns = {}
             self._update_calibration_values()
             self.manual_calibration_pose_encoder_deg = None
             self.manual_calibration_setup = None
+            self.manual_calibration_motor_directions = (
+                self._current_motor_directions()
+            )
             self.calibration_valid = False
             self._schedule_config_save()
             self.calibration_status.setText("Calibração manual necessária após alterar o zero.")

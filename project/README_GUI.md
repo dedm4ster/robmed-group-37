@@ -45,9 +45,9 @@ motores estão assumidos como `1, 2, 3, 4`.
 
 ## Configuração e calibração
 
-As opções de câmara, caminho do modelo, porta, baud rate, passo manual e dados
-de calibração manual são guardados automaticamente em `robot_config.json`,
-junto à aplicação.
+As opções de câmara, caminho do modelo, porta, baud rate, passo manual, limites
+e parâmetros dos motores e dados de calibração são guardados automaticamente em
+`robot_config.json`, junto à aplicação.
 
 Use **Exportar configuração…** para guardar uma cópia JSON noutro local e
 **Importar configuração…** para carregar uma cópia. A importação valida o ficheiro,
@@ -71,11 +71,14 @@ iniciada. O campo **Modelo** permite escolher outro ficheiro `.task`.
    recuperada, clique **Iniciar seguimento**. Se perder o rosto, o robô mantém
    a última pose.
 
-A tabela de calibração mostra os coeficientes X/Y/Z de cada motor em `%/°`.
-Também podem ser ajustados manualmente; qualquer alteração é guardada e a
-calibração é recalculada. O seguimento continua a usar apenas os três motores
-mais independentes, mantendo o quarto fixo. Valores por configurar começam a
-zero e não contam como uma medição útil até serem ajustados ou medidos.
+Os coeficientes X/Y/Z são calculados pela calibração visual, guardados e usados
+internamente pelo seguimento; a tabela é apenas informativa. O seguimento usa os
+três motores mais independentes e mantém o quarto fixo.
+
+Cada painel de motor permite configurar o swing (limites mínimo/máximo relativos
+ao zero), o centro/offset, a direção lógica e os perfis máximos de velocidade e
+aceleração. O offset é relativo à posição lida quando os motores ligam; alterar
+a direção inverte o sinal e atualiza a calibração visual guardada.
 
 X/Y vêm do ponto médio dos olhos face ao alvo do notebook; Z é estimado pela
 separação aparente entre os olhos (alvo de 20% da largura da imagem). Z é relativo,
