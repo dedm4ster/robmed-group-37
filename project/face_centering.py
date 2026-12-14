@@ -113,6 +113,12 @@ class CameraWorker(QThread):
                 has_face = bool(result.face_landmarks)
                 error_x = error_y = 0.0
                 eye_spacing_ratio = 0.0
+                target_eye_spacing_ratio = self.config.get("eye_spacing_target_ratio")
+                target_eye_spacing_text = (
+                    f"{target_eye_spacing_ratio * 100:.1f}%"
+                    if target_eye_spacing_ratio > 0
+                    else "—"
+                )
                 if has_face:
                     lm = result.face_landmarks[0]
                     left_eye = (int(lm[LEFT_EYE_IDX].x * w), int(lm[LEFT_EYE_IDX].y * h))
@@ -128,6 +134,27 @@ class CameraWorker(QThread):
                     error_x = eye_mid[0] / w - target_x
                     error_y = eye_mid[1] / h - target_y
 
+                    if target_eye_spacing_ratio > 0:
+                        target_half_spacing_px = target_eye_spacing_ratio * w / 2
+                        target_left_eye = (
+                            round(eye_mid[0] - target_half_spacing_px),
+                            eye_mid[1],
+                        )
+                        target_right_eye = (
+                            round(eye_mid[0] + target_half_spacing_px),
+                            eye_mid[1],
+                        )
+                        target_colour = (255, 0, 255)
+                        cv2.line(
+                            frame,
+                            target_left_eye,
+                            target_right_eye,
+                            target_colour,
+                            1,
+                        )
+                        cv2.circle(frame, target_left_eye, 9, target_colour, 2)
+                        cv2.circle(frame, target_right_eye, 9, target_colour, 2)
+
                     cv2.circle(frame, left_eye, 6, (0, 255, 0), -1)
                     cv2.circle(frame, right_eye, 6, (0, 255, 0), -1)
                     cv2.circle(frame, eye_mid, 7, (0, 255, 0), -1)
@@ -136,7 +163,8 @@ class CameraWorker(QThread):
                     cv2.putText(
                         frame,
                         f"X {error_x:+.3f}  Y {error_y:+.3f}  "
-                        f"olhos {eye_spacing_ratio * 100:.1f}%",
+                        f"olhos {eye_spacing_ratio * 100:.1f}%  "
+                        f"alvo Z {target_eye_spacing_text}",
                         (15, 30),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.6,
@@ -516,7 +544,7 @@ class MainWindow(QMainWindow):
         assign_layout.addLayout(self._axis_row("Y (tilt):", self.y_motor_combo, self.y_dir_combo))
 
         step_row = QHBoxLayout()
-        step_row.addWidget(QLabel("Passo seguimento:"))
+        step_row.addWidget(QLabel("Passo máx./tick XY:"))
         self.follow_step_spin = QDoubleSpinBox()
         self.follow_step_spin.setRange(0.05, 2.0)
         self.follow_step_spin.setSingleStep(0.05)
@@ -525,6 +553,17 @@ class MainWindow(QMainWindow):
         step_row.addWidget(self.follow_step_spin)
         step_row.addStretch(1)
         assign_layout.addLayout(step_row)
+
+        follow_kp_row = QHBoxLayout()
+        follow_kp_row.addWidget(QLabel("Ganho P XY:"))
+        self.follow_kp_spin = QDoubleSpinBox()
+        self.follow_kp_spin.setRange(0.0, 30.0)
+        self.follow_kp_spin.setSingleStep(0.5)
+        self.follow_kp_spin.setDecimals(1)
+        self.follow_kp_spin.setSuffix("°/erro")
+        follow_kp_row.addWidget(self.follow_kp_spin)
+        follow_kp_row.addStretch(1)
+        assign_layout.addLayout(follow_kp_row)
 
         self.follow_btn = QPushButton("Iniciar centragem")
         self.follow_btn.setEnabled(False)
@@ -573,21 +612,37 @@ class MainWindow(QMainWindow):
         distance_layout.addLayout(z_mapping_row_b)
 
         z_controls_row = QHBoxLayout()
-        z_controls_row.addWidget(QLabel("Passo Z:"))
+        z_controls_row.addWidget(QLabel("Passo máx. Z:"))
         self.z_step_spin = QDoubleSpinBox()
         self.z_step_spin.setRange(0.05, 0.5)
         self.z_step_spin.setSingleStep(0.05)
         self.z_step_spin.setDecimals(2)
         self.z_step_spin.setSuffix("°")
         z_controls_row.addWidget(self.z_step_spin)
-        z_controls_row.addWidget(QLabel("Limite das juntas Z:"))
+        z_controls_row.addStretch(1)
+        distance_layout.addLayout(z_controls_row)
+
+        z_kp_row = QHBoxLayout()
+        z_kp_row.addWidget(QLabel("Ganho P Z:"))
+        self.z_kp_spin = QDoubleSpinBox()
+        self.z_kp_spin.setRange(0.0, 200.0)
+        self.z_kp_spin.setSingleStep(5.0)
+        self.z_kp_spin.setDecimals(1)
+        self.z_kp_spin.setSuffix("°/erro")
+        z_kp_row.addWidget(self.z_kp_spin)
+        z_kp_row.addStretch(1)
+        distance_layout.addLayout(z_kp_row)
+
+        z_limit_row = QHBoxLayout()
+        z_limit_row.addWidget(QLabel("Limite das juntas Z:"))
         self.z_limit_spin = QDoubleSpinBox()
         self.z_limit_spin.setRange(0.1, 10.0)
         self.z_limit_spin.setSingleStep(0.5)
         self.z_limit_spin.setDecimals(1)
         self.z_limit_spin.setSuffix("°")
-        z_controls_row.addWidget(self.z_limit_spin)
-        distance_layout.addLayout(z_controls_row)
+        z_limit_row.addWidget(self.z_limit_spin)
+        z_limit_row.addStretch(1)
+        distance_layout.addLayout(z_limit_row)
 
         self.z_follow_check = QCheckBox("Controlar distância automaticamente durante a centragem")
         self.z_follow_check.setToolTip(
@@ -707,6 +762,7 @@ class MainWindow(QMainWindow):
         self._set_combo_by_data(self.y_motor_combo, self.config.get("y_motor_id"))
         self._set_combo_by_data(self.y_dir_combo, self.config.get("y_dir"))
         self.follow_step_spin.setValue(self.config.get("follow_step_deg"))
+        self.follow_kp_spin.setValue(self.config.get("follow_kp_deg"))
         self.eye_spacing_target_spin.setValue(
             self.config.get("eye_spacing_target_ratio") * 100.0
         )
@@ -717,6 +773,7 @@ class MainWindow(QMainWindow):
         self._set_combo_by_data(self.z_motor_b_dir_combo, self.config.get("z_motor_b_dir"))
         self.z_motor_b_scale_spin.setValue(self.config.get("z_motor_b_scale"))
         self.z_step_spin.setValue(self.config.get("z_step_deg"))
+        self.z_kp_spin.setValue(self.config.get("z_kp_deg"))
         self.z_limit_spin.setValue(self.config.get("z_soft_limit_deg"))
         self.z_follow_check.setChecked(self.config.get("z_enabled"))
 
@@ -731,6 +788,7 @@ class MainWindow(QMainWindow):
         self.y_motor_combo.currentIndexChanged.connect(self._save_axis)
         self.y_dir_combo.currentIndexChanged.connect(self._save_axis)
         self.follow_step_spin.valueChanged.connect(self._save_follow_step)
+        self.follow_kp_spin.valueChanged.connect(self._save_follow_kp)
         self.eye_spacing_target_spin.valueChanged.connect(self._save_eye_spacing_target)
         self.z_motor_a_combo.currentIndexChanged.connect(self._save_z_config)
         self.z_motor_a_dir_combo.currentIndexChanged.connect(self._save_z_config)
@@ -739,6 +797,7 @@ class MainWindow(QMainWindow):
         self.z_motor_b_dir_combo.currentIndexChanged.connect(self._save_z_config)
         self.z_motor_b_scale_spin.valueChanged.connect(self._save_z_config)
         self.z_step_spin.valueChanged.connect(self._save_z_config)
+        self.z_kp_spin.valueChanged.connect(self._save_z_config)
         self.z_limit_spin.valueChanged.connect(self._save_z_config)
         self.z_follow_check.toggled.connect(self._save_z_config)
 
@@ -765,6 +824,9 @@ class MainWindow(QMainWindow):
     def _save_follow_step(self, value: float) -> None:
         self.config.set("follow_step_deg", float(value))
 
+    def _save_follow_kp(self, value: float) -> None:
+        self.config.set("follow_kp_deg", float(value))
+
     def _save_eye_spacing_target(self, value: float) -> None:
         self.config.set("eye_spacing_target_ratio", float(value) / 100.0)
         self._update_eye_spacing_label()
@@ -778,6 +840,7 @@ class MainWindow(QMainWindow):
             ("z_motor_b_dir", int(self.z_motor_b_dir_combo.currentData())),
             ("z_motor_b_scale", float(self.z_motor_b_scale_spin.value())),
             ("z_step_deg", float(self.z_step_spin.value())),
+            ("z_kp_deg", float(self.z_kp_spin.value())),
             ("z_soft_limit_deg", float(self.z_limit_spin.value())),
             ("z_enabled", self.z_follow_check.isChecked()),
         )
@@ -987,6 +1050,11 @@ class MainWindow(QMainWindow):
 
     def _move_z_pair(self, direction: int, during_follow: bool) -> bool:
         """Move os dois motores Z juntos; +1 aproxima, -1 afasta."""
+        step = float(self.z_step_spin.value())
+        return self._move_z_pair_delta(direction * step, during_follow)
+
+    def _move_z_pair_delta(self, delta_deg: float, during_follow: bool) -> bool:
+        """Move o par Z por um delta assinado, em graus lógicos."""
         error = self._z_config_error()
         if error:
             self._show_error(error)
@@ -1005,7 +1073,6 @@ class MainWindow(QMainWindow):
             ),
         )
         targets = self.follow_targets if during_follow else self.manual_targets
-        step = float(self.z_step_spin.value())
         limit = float(self.z_limit_spin.value())
         proposed = []
 
@@ -1014,7 +1081,7 @@ class MainWindow(QMainWindow):
             if base is None:
                 self._show_error(f"Posição do motor Z ID {dxl_id} indisponível.")
                 return False
-            target = base + direction * z_sign * step * scale
+            target = base + delta_deg * z_sign * scale
             if abs(target) > limit + 1e-9:
                 self._set_status(
                     f"Limite Z atingido (±{limit:.1f}° relativos à posição ao ligar)."
@@ -1120,7 +1187,8 @@ class MainWindow(QMainWindow):
             return
 
         error_x, error_y = self.latest_error
-        step = float(self.follow_step_spin.value())
+        max_step = float(self.follow_step_spin.value())
+        kp = self.config.get("follow_kp_deg")
         deadband = self.config.get("follow_deadband")
         soft_limit = self.config.get("soft_limit_deg")
         x_id = int(self.x_motor_combo.currentData())
@@ -1129,9 +1197,10 @@ class MainWindow(QMainWindow):
         y_dir = int(self.y_dir_combo.currentData())
 
         for dxl_id, axis_error, direction in ((x_id, error_x, x_dir), (y_id, error_y, y_dir)):
-            if abs(axis_error) < deadband:
+            if abs(axis_error) <= deadband:
                 continue
-            delta = direction * math.copysign(step, axis_error)
+            error_outside_deadband = axis_error - math.copysign(deadband, axis_error)
+            delta = max(-max_step, min(max_step, direction * kp * error_outside_deadband))
             target = self.follow_targets[dxl_id] + delta
             target = max(-soft_limit, min(soft_limit, target))
             self.follow_targets[dxl_id] = target
@@ -1147,8 +1216,16 @@ class MainWindow(QMainWindow):
                 and time.monotonic() - self.last_z_command_at >= update_period
             ):
                 # Eye spacing abaixo do alvo: rosto demasiado longe -> aproximar.
-                z_direction = 1 if spacing_error > 0 else -1
-                self._move_z_pair(z_direction, during_follow=True)
+                error_outside_deadband = spacing_error - math.copysign(
+                    z_deadband,
+                    spacing_error,
+                )
+                max_step = float(self.z_step_spin.value())
+                delta_deg = max(
+                    -max_step,
+                    min(max_step, self.config.get("z_kp_deg") * error_outside_deadband),
+                )
+                self._move_z_pair_delta(delta_deg, during_follow=True)
 
     def _stop_follow(self) -> None:
         self.follow_timer.stop()
@@ -1210,6 +1287,7 @@ class MainWindow(QMainWindow):
             self.z_motor_b_dir_combo,
             self.z_motor_b_scale_spin,
             self.z_step_spin,
+            self.z_kp_spin,
             self.z_limit_spin,
         )
         for widget in z_config_widgets:

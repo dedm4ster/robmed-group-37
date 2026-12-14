@@ -121,6 +121,7 @@ def _fields() -> tuple[Field, ...]:
         Field("y_motor_id", 1, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
         Field("y_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
         Field("follow_step_deg", 0.25, lambda v, d: _float(v, d, 0.05, 2.0)),
+        Field("follow_kp_deg", 3.0, lambda v, d: _float(v, d, 0.0, 30.0)),
         Field(
             "eye_spacing_target_ratio",
             0.0,
@@ -139,6 +140,7 @@ def _fields() -> tuple[Field, ...]:
         Field("z_motor_b_dir", 0, lambda v, d: _choice(v, d, (-1, 0, 1))),
         Field("z_motor_b_scale", 1.0, lambda v, d: _float(v, d, 0.1, 3.0)),
         Field("z_step_deg", 0.1, lambda v, d: _float(v, d, 0.05, 0.5)),
+        Field("z_kp_deg", 20.0, lambda v, d: _float(v, d, 0.0, 200.0)),
         Field("z_soft_limit_deg", 2.0, lambda v, d: _float(v, d, 0.1, 10.0)),
         Field("z_update_period_ms", 500, lambda v, d: _int(v, d, 200, 3000)),
         # --- afinação (guardada, editável à mão no JSON) -----------------
