@@ -7,8 +7,23 @@ de centragem facial para um braço Dynamixel e os materiais práticos da cadeira
 
 A aplicação `project/face_centering.py` usa uma webcam local e MediaPipe para
 detetar o ponto médio dos olhos (landmarks 33 e 263). O utilizador seleciona
-dois dos quatro motores Dynamixel XL430 para os eixos X (pan) e Y (tilt), com
-sentido configurável. O alvo é 50% da largura e 42% da altura da imagem.
+os motores Dynamixel XL430 para os eixos X (pan) e Y (tilt), com sentido
+configurável. O alvo é 50% da largura e 42% da altura da imagem.
+
+Opcionalmente, um par de motores Z pode aproximar ou afastar o braço para
+manter a separação aparente entre os olhos num alvo configurável (% da largura
+da imagem). O alvo pode ser capturado a partir da distância desejada. O Z usa
+passos coordenados e limitados dos motores selecionados; os sentidos devem ser
+testados antes de ativar o seguimento automático. A separação dos olhos é uma
+estimativa relativa (sensível à rotação da cabeça), não uma distância métrica em
+centímetros; para medir, mantém o rosto de frente para a câmara.
+
+Para configurar Z, inicia a câmara, coloca a pessoa à distância pretendida e
+carrega em **Usar atual como alvo**. Configura o par de motores e os sentidos
+para que **Z+** aumente a separação medida; valida com **Z+ Aproximar** e
+**Z− Afastar** em passos pequenos antes de ativar **Controlar distância
+automaticamente**. O par inicial é IDs 2 e 3, mas a atribuição e a escala de
+cada junta podem ser ajustadas na interface.
 
 O acesso Dynamixel reutiliza `project/dxl_bus.py`. A aplicação não liga os
 motores nem inicia a câmara automaticamente: cada subsistema é iniciado pela
@@ -61,10 +76,12 @@ dados do utilizador: `~/.local/share/robotgui/config.json` (ou
 `$XDG_DATA_HOME/robotgui/config.json`) em Linux e
 `%LOCALAPPDATA%/robotgui/config.json` em Windows.
 
-**Segurança:** apoia mecanicamente o braço antes de ligar o torque. Quando o
-torque é desligado, o braço pode ceder sob gravidade. Mantém pessoas e mãos
-afastadas da zona de movimento; a aplicação não substitui uma paragem de
-emergência física e não é um dispositivo médico.
+**Segurança:** apoia mecanicamente o braço antes de ligar o torque. Antes de
+ativar Z, confirma com passos manuais pequenos que `Z+` aproxima e `Z−` afasta.
+Os limites são relativos à posição dos motores ao ligar, não substituem limites
+mecânicos. Quando o torque é desligado, o braço pode ceder sob gravidade. Mantém
+pessoas e mãos afastadas da zona de movimento; a aplicação não substitui uma
+paragem de emergência física e não é um dispositivo médico.
 
 ## Estrutura do repositório
 

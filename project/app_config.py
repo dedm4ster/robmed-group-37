@@ -90,6 +90,10 @@ def _choice(value: Any, default: int, allowed: tuple[int, ...]) -> int:
     return v if v in allowed else default
 
 
+def _bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
 def _default_port() -> str:
     return "COM4" if os.name == "nt" else "/dev/ttyACM0"
 
@@ -112,11 +116,31 @@ def _fields() -> tuple[Field, ...]:
         Field("port", _default_port(), _str),
         Field("baud", 1_000_000, lambda v, d: _choice(v, d, (57600, 115200, 1_000_000))),
         Field("camera_index", 0, lambda v, d: _int(v, d, 0, 9)),
-        Field("x_motor_id", 1, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
+        Field("x_motor_id", 4, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
         Field("x_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
-        Field("y_motor_id", 2, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
+        Field("y_motor_id", 1, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
         Field("y_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
         Field("follow_step_deg", 0.25, lambda v, d: _float(v, d, 0.05, 2.0)),
+        Field(
+            "eye_spacing_target_ratio",
+            0.0,
+            lambda v, d: _float(v, d, 0.0, 0.8),
+        ),
+        Field(
+            "eye_spacing_deadband_ratio",
+            0.005,
+            lambda v, d: _float(v, d, 0.001, 0.1),
+        ),
+        Field("z_enabled", False, _bool),
+        Field("z_motor_a_id", 2, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
+        Field("z_motor_a_dir", 0, lambda v, d: _choice(v, d, (-1, 0, 1))),
+        Field("z_motor_a_scale", 1.0, lambda v, d: _float(v, d, 0.1, 3.0)),
+        Field("z_motor_b_id", 3, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
+        Field("z_motor_b_dir", 0, lambda v, d: _choice(v, d, (-1, 0, 1))),
+        Field("z_motor_b_scale", 1.0, lambda v, d: _float(v, d, 0.1, 3.0)),
+        Field("z_step_deg", 0.1, lambda v, d: _float(v, d, 0.05, 0.5)),
+        Field("z_soft_limit_deg", 2.0, lambda v, d: _float(v, d, 0.1, 10.0)),
+        Field("z_update_period_ms", 500, lambda v, d: _int(v, d, 200, 3000)),
         # --- afinação (guardada, editável à mão no JSON) -----------------
         Field("soft_limit_deg", 30.0, lambda v, d: _float(v, d, 1.0, 170.0)),
         Field("follow_period_ms", 100, lambda v, d: _int(v, d, 20, 2000)),

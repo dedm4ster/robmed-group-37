@@ -1,8 +1,8 @@
 """Centragem facial com 4 motores Dynamixel + webcam local (PySide6 simplificado).
 
-Lê a webcam, deteta os olhos com MediaPipe (landmarks 33 e 263) e move DOIS dos
-quatro motores — um no eixo X (pan) e outro no Y (tilt), escolhidos em runtime —
-para manter o ponto médio dos olhos no alvo (50% da largura, 42% da altura).
+Lê a webcam, deteta os olhos com MediaPipe (landmarks 33 e 263) e move os motores
+X/Y selecionados para centrar o rosto. Opcionalmente, comanda um par de motores
+em conjunto para aproximar/afastar até à separação-alvo dos olhos.
 
 Reutiliza dxl_bus.py para toda a comunicação Dynamixel.
 """
@@ -10,6 +10,7 @@ Reutiliza dxl_bus.py para toda a comunicação Dynamixel.
 import math
 import os
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QGroupBox,
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -55,7 +58,7 @@ class CameraWorker(QThread):
     """Lê a webcam e calcula o centro dos olhos (mesmos nomes do notebook)."""
 
     frame_ready = Signal(QImage)
-    face_ready = Signal(float, float, bool)  # error_x, error_y, has_face
+    face_ready = Signal(float, float, float, bool)  # x, y, eye spacing ratio, has_face
     status = Signal(str)
 
     def __init__(self, config: Config):
@@ -109,10 +112,15 @@ class CameraWorker(QThread):
 
                 has_face = bool(result.face_landmarks)
                 error_x = error_y = 0.0
+                eye_spacing_ratio = 0.0
                 if has_face:
                     lm = result.face_landmarks[0]
                     left_eye = (int(lm[LEFT_EYE_IDX].x * w), int(lm[LEFT_EYE_IDX].y * h))
                     right_eye = (int(lm[RIGHT_EYE_IDX].x * w), int(lm[RIGHT_EYE_IDX].y * h))
+                    eye_spacing_ratio = math.hypot(
+                        right_eye[0] - left_eye[0],
+                        right_eye[1] - left_eye[1],
+                    ) / w
                     eye_mid = (
                         (left_eye[0] + right_eye[0]) // 2,
                         (left_eye[1] + right_eye[1]) // 2,
@@ -127,7 +135,8 @@ class CameraWorker(QThread):
                     cv2.line(frame, eye_mid, target, (0, 255, 255), 2)
                     cv2.putText(
                         frame,
-                        f"X {error_x:+.3f}  Y {error_y:+.3f}",
+                        f"X {error_x:+.3f}  Y {error_y:+.3f}  "
+                        f"olhos {eye_spacing_ratio * 100:.1f}%",
                         (15, 30),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.6,
@@ -147,7 +156,7 @@ class CameraWorker(QThread):
                         cv2.LINE_AA,
                     )
 
-                self.face_ready.emit(error_x, error_y, has_face)
+                self.face_ready.emit(error_x, error_y, eye_spacing_ratio, has_face)
 
                 rgb_display = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 h, w, ch = rgb_display.shape
@@ -299,6 +308,66 @@ class MotorWorker(QObject):
         except Exception as exc:
             self.error.emit(f"Falha ao mover ID {dxl_id}: {exc}")
 
+    @Slot(int, float, int, float)
+    def move_pair(
+        self,
+        id_a: int,
+        relative_a_deg: float,
+        id_b: int,
+        relative_b_deg: float,
+    ) -> None:
+        """Comanda dois motores no mesmo Sync Write para movimento coordenado."""
+        if self.bus is None:
+            self.error.emit("Liga os motores primeiro.")
+            return
+        if id_a == id_b or id_a not in self.ids or id_b not in self.ids:
+            self.error.emit("O par Z tem de conter dois motores distintos e ligados.")
+            return
+
+        from dxl_bus import ADDR
+
+        soft_limit = self.config.get("z_soft_limit_deg")
+        relatives = {
+            id_a: max(-soft_limit, min(soft_limit, relative_a_deg)),
+            id_b: max(-soft_limit, min(soft_limit, relative_b_deg)),
+        }
+        eps = 2 * math.pi / 4096
+        goals = {}
+        torques = {}
+        cleared = []
+        try:
+            for dxl_id, relative_deg in relatives.items():
+                torque = bool(
+                    self.bus.read(dxl_id, ADDR["TORQUE_ENABLE"], 1, signed=False)
+                )
+                torques[dxl_id] = torque
+                q = self.zero[dxl_id] + math.radians(relative_deg)
+                goals[dxl_id] = max(-math.pi + eps, min(math.pi - eps, q))
+                self.bus.clear_bus_watchdog(dxl_id)
+                cleared.append(dxl_id)
+
+            # Um único Protocol 2.0 Sync Write aplica ambos os alvos juntos.
+            self.bus.sync_position(goals)
+        except Exception as exc:
+            self.error.emit(f"Falha ao mover par Z: {exc}")
+            return
+        finally:
+            for dxl_id in cleared:
+                try:
+                    self.bus.set_bus_watchdog(
+                        dxl_id,
+                        self.config.get("watchdog_ms"),
+                    )
+                except Exception as exc:
+                    self.error.emit(f"Falha ao rearmar watchdog do ID {dxl_id}: {exc}")
+
+        for dxl_id, was_torque_on in torques.items():
+            if not was_torque_on:
+                try:
+                    self.bus.torque(dxl_id, True)
+                except Exception as exc:
+                    self.error.emit(f"Falha ao reativar torque do ID {dxl_id}: {exc}")
+
     @Slot()
     def disconnect_bus(self) -> None:
         self._close()
@@ -324,6 +393,7 @@ class MotorWorker(QObject):
 
 class MainWindow(QMainWindow):
     move_requested = Signal(int, float)
+    move_pair_requested = Signal(int, float, int, float)
     connect_requested = Signal(str, int)
     disconnect_requested = Signal()
 
@@ -331,7 +401,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.setWindowTitle("RobMed — Centragem facial")
-        self.resize(1280, 840)
+        self.resize(1180, 720)
 
         self.camera_worker = None
         self.motor_connected = False
@@ -342,6 +412,8 @@ class MainWindow(QMainWindow):
         self.follow_active = False
         self.follow_targets = {}     # id -> alvo relativo (graus)
         self.latest_error = None     # (error_x, error_y) ou None
+        self.latest_eye_spacing_ratio = None
+        self.last_z_command_at = 0.0
 
         self.motor_thread = QThread(self)
         self.motor_worker = MotorWorker(self.config)
@@ -349,6 +421,7 @@ class MainWindow(QMainWindow):
         self.connect_requested.connect(self.motor_worker.connect_bus)
         self.disconnect_requested.connect(self.motor_worker.disconnect_bus)
         self.move_requested.connect(self.motor_worker.move_motor)
+        self.move_pair_requested.connect(self.motor_worker.move_pair)
         self.motor_worker.connection_changed.connect(self._on_connection)
         self.motor_worker.status.connect(self._set_status)
         self.motor_worker.error.connect(self._show_error)
@@ -370,8 +443,8 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
 
         warning = QLabel(
-            "A centragem move dois motores. Apoia mecanicamente o braço e mantém "
-            "mãos e pessoas fora da zona de movimento."
+            "A centragem X/Y pode também mover o par Z configurado. Apoia "
+            "mecanicamente o braço e mantém mãos e pessoas fora da zona de movimento."
         )
         warning.setWordWrap(True)
         warning.setStyleSheet(
@@ -428,13 +501,13 @@ class MainWindow(QMainWindow):
 
         assign_box = QGroupBox("Atribuição X/Y (seleção em runtime)")
         assign_layout = QVBoxLayout(assign_box)
-        assign_layout.addWidget(
-            QLabel(
-                "Usa os botões -/+ de cada motor para identificar qual move o rosto "
-                "na horizontal (X) e qual na vertical (Y). Atribui o ID e o sentido. "
-                "Se o seguimento correr ao contrário, inverte o sentido."
-            )
+        assign_help = QLabel(
+            "Usa os botões -/+ de cada motor para identificar qual move o rosto "
+            "na horizontal (X) e qual na vertical (Y). Atribui o ID e o sentido. "
+            "Se o seguimento correr ao contrário, inverte o sentido."
         )
+        assign_help.setWordWrap(True)
+        assign_layout.addWidget(assign_help)
         self.x_motor_combo = self._make_motor_combo()
         self.x_dir_combo = self._make_dir_combo()
         self.y_motor_combo = self._make_motor_combo()
@@ -459,6 +532,80 @@ class MainWindow(QMainWindow):
         assign_layout.addWidget(self.follow_btn)
         right_layout.addWidget(assign_box)
 
+        distance_box = QGroupBox("Distância / eixo Z")
+        distance_layout = QVBoxLayout(distance_box)
+        self.eye_spacing_label = QLabel("Separação dos olhos: —")
+        self.eye_spacing_label.setWordWrap(True)
+        distance_layout.addWidget(self.eye_spacing_label)
+
+        target_row = QHBoxLayout()
+        target_row.addWidget(QLabel("Alvo (% largura):"))
+        self.eye_spacing_target_spin = QDoubleSpinBox()
+        self.eye_spacing_target_spin.setRange(0.0, 80.0)
+        self.eye_spacing_target_spin.setSingleStep(0.5)
+        self.eye_spacing_target_spin.setDecimals(1)
+        self.eye_spacing_target_spin.setSuffix("%")
+        self.capture_eye_spacing_btn = QPushButton("Usar atual como alvo")
+        self.capture_eye_spacing_btn.setEnabled(False)
+        self.capture_eye_spacing_btn.clicked.connect(self._capture_eye_spacing_target)
+        target_row.addWidget(self.eye_spacing_target_spin)
+        target_row.addWidget(self.capture_eye_spacing_btn)
+        distance_layout.addLayout(target_row)
+
+        z_mapping_row = QHBoxLayout()
+        z_mapping_row.addWidget(QLabel("Aproximar:"))
+        self.z_motor_a_combo = self._make_motor_combo()
+        self.z_motor_a_dir_combo = self._make_z_dir_combo()
+        self.z_motor_a_scale_spin = self._make_z_scale_spin()
+        z_mapping_row.addWidget(self.z_motor_a_combo)
+        z_mapping_row.addWidget(self.z_motor_a_dir_combo)
+        z_mapping_row.addWidget(self.z_motor_a_scale_spin)
+        distance_layout.addLayout(z_mapping_row)
+
+        z_mapping_row_b = QHBoxLayout()
+        z_mapping_row_b.addWidget(QLabel("Em conjunto:"))
+        self.z_motor_b_combo = self._make_motor_combo()
+        self.z_motor_b_dir_combo = self._make_z_dir_combo()
+        self.z_motor_b_scale_spin = self._make_z_scale_spin()
+        z_mapping_row_b.addWidget(self.z_motor_b_combo)
+        z_mapping_row_b.addWidget(self.z_motor_b_dir_combo)
+        z_mapping_row_b.addWidget(self.z_motor_b_scale_spin)
+        distance_layout.addLayout(z_mapping_row_b)
+
+        z_controls_row = QHBoxLayout()
+        z_controls_row.addWidget(QLabel("Passo Z:"))
+        self.z_step_spin = QDoubleSpinBox()
+        self.z_step_spin.setRange(0.05, 0.5)
+        self.z_step_spin.setSingleStep(0.05)
+        self.z_step_spin.setDecimals(2)
+        self.z_step_spin.setSuffix("°")
+        z_controls_row.addWidget(self.z_step_spin)
+        z_controls_row.addWidget(QLabel("Limite das juntas Z:"))
+        self.z_limit_spin = QDoubleSpinBox()
+        self.z_limit_spin.setRange(0.1, 10.0)
+        self.z_limit_spin.setSingleStep(0.5)
+        self.z_limit_spin.setDecimals(1)
+        self.z_limit_spin.setSuffix("°")
+        z_controls_row.addWidget(self.z_limit_spin)
+        distance_layout.addLayout(z_controls_row)
+
+        self.z_follow_check = QCheckBox("Controlar distância automaticamente durante a centragem")
+        self.z_follow_check.setToolTip(
+            "Só ativa depois de configurar e testar os sentidos de aproximação dos dois motores."
+        )
+        distance_layout.addWidget(self.z_follow_check)
+        z_help = QLabel(
+            "Põe a pessoa à distância desejada e usa o botão para guardar o alvo. "
+            "Usa o jog individual dos motores 2/3 para descobrir os sentidos; "
+            "configure-os para que Z+ aumente a separação dos olhos. Teste "
+            "primeiro com passos pequenos e braço apoiado. O limite angular é "
+            "relativo à posição dos motores ao ligar. A estimativa depende da "
+            "pose; mantém o rosto de frente."
+        )
+        z_help.setWordWrap(True)
+        distance_layout.addWidget(z_help)
+        right_layout.addWidget(distance_box)
+
         manual_box = QGroupBox("Controlo manual (jog)")
         manual_layout = QVBoxLayout(manual_box)
         self.jog_buttons = {}
@@ -477,10 +624,24 @@ class MainWindow(QMainWindow):
             row.addWidget(minus)
             row.addWidget(plus)
             manual_layout.addLayout(row)
+        z_jog_row = QHBoxLayout()
+        self.z_retract_btn = QPushButton("Z− Afastar")
+        self.z_approach_btn = QPushButton("Z+ Aproximar")
+        self.z_retract_btn.clicked.connect(lambda: self._jog_z(-1))
+        self.z_approach_btn.clicked.connect(lambda: self._jog_z(+1))
+        z_jog_row.addWidget(self.z_retract_btn)
+        z_jog_row.addWidget(self.z_approach_btn)
+        manual_layout.addLayout(z_jog_row)
         right_layout.addWidget(manual_box)
         right_layout.addStretch(1)
 
-        content.addWidget(right, 2)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setMinimumWidth(390)
+        right_scroll.setMaximumWidth(500)
+        right_scroll.setWidget(right)
+        content.addWidget(right_scroll, 2)
         root.addLayout(content, 1)
 
         self.status_label = QLabel("Pronto")
@@ -500,6 +661,24 @@ class MainWindow(QMainWindow):
         combo.addItem("sentido +1", 1)
         combo.addItem("sentido -1", -1)
         return combo
+
+    @staticmethod
+    def _make_z_dir_combo() -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("não configurado", 0)
+        combo.addItem("sentido +1", 1)
+        combo.addItem("sentido -1", -1)
+        return combo
+
+    @staticmethod
+    def _make_z_scale_spin() -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.1, 3.0)
+        spin.setSingleStep(0.1)
+        spin.setDecimals(1)
+        spin.setPrefix("×")
+        spin.setToolTip("Escala relativa do movimento desta junta no comando Z.")
+        return spin
 
     @staticmethod
     def _axis_row(text: str, motor_combo: QComboBox, dir_combo: QComboBox) -> QHBoxLayout:
@@ -528,6 +707,18 @@ class MainWindow(QMainWindow):
         self._set_combo_by_data(self.y_motor_combo, self.config.get("y_motor_id"))
         self._set_combo_by_data(self.y_dir_combo, self.config.get("y_dir"))
         self.follow_step_spin.setValue(self.config.get("follow_step_deg"))
+        self.eye_spacing_target_spin.setValue(
+            self.config.get("eye_spacing_target_ratio") * 100.0
+        )
+        self._set_combo_by_data(self.z_motor_a_combo, self.config.get("z_motor_a_id"))
+        self._set_combo_by_data(self.z_motor_a_dir_combo, self.config.get("z_motor_a_dir"))
+        self.z_motor_a_scale_spin.setValue(self.config.get("z_motor_a_scale"))
+        self._set_combo_by_data(self.z_motor_b_combo, self.config.get("z_motor_b_id"))
+        self._set_combo_by_data(self.z_motor_b_dir_combo, self.config.get("z_motor_b_dir"))
+        self.z_motor_b_scale_spin.setValue(self.config.get("z_motor_b_scale"))
+        self.z_step_spin.setValue(self.config.get("z_step_deg"))
+        self.z_limit_spin.setValue(self.config.get("z_soft_limit_deg"))
+        self.z_follow_check.setChecked(self.config.get("z_enabled"))
 
     def _connect_config_signals(self) -> None:
         """Guarda automaticamente cada alteração através da abstração Config."""
@@ -540,6 +731,16 @@ class MainWindow(QMainWindow):
         self.y_motor_combo.currentIndexChanged.connect(self._save_axis)
         self.y_dir_combo.currentIndexChanged.connect(self._save_axis)
         self.follow_step_spin.valueChanged.connect(self._save_follow_step)
+        self.eye_spacing_target_spin.valueChanged.connect(self._save_eye_spacing_target)
+        self.z_motor_a_combo.currentIndexChanged.connect(self._save_z_config)
+        self.z_motor_a_dir_combo.currentIndexChanged.connect(self._save_z_config)
+        self.z_motor_a_scale_spin.valueChanged.connect(self._save_z_config)
+        self.z_motor_b_combo.currentIndexChanged.connect(self._save_z_config)
+        self.z_motor_b_dir_combo.currentIndexChanged.connect(self._save_z_config)
+        self.z_motor_b_scale_spin.valueChanged.connect(self._save_z_config)
+        self.z_step_spin.valueChanged.connect(self._save_z_config)
+        self.z_limit_spin.valueChanged.connect(self._save_z_config)
+        self.z_follow_check.toggled.connect(self._save_z_config)
 
     def _save_port(self) -> None:
         text = self.port_combo.currentText().strip()
@@ -564,6 +765,34 @@ class MainWindow(QMainWindow):
     def _save_follow_step(self, value: float) -> None:
         self.config.set("follow_step_deg", float(value))
 
+    def _save_eye_spacing_target(self, value: float) -> None:
+        self.config.set("eye_spacing_target_ratio", float(value) / 100.0)
+        self._update_eye_spacing_label()
+
+    def _save_z_config(self, *_args) -> None:
+        values = (
+            ("z_motor_a_id", int(self.z_motor_a_combo.currentData())),
+            ("z_motor_a_dir", int(self.z_motor_a_dir_combo.currentData())),
+            ("z_motor_a_scale", float(self.z_motor_a_scale_spin.value())),
+            ("z_motor_b_id", int(self.z_motor_b_combo.currentData())),
+            ("z_motor_b_dir", int(self.z_motor_b_dir_combo.currentData())),
+            ("z_motor_b_scale", float(self.z_motor_b_scale_spin.value())),
+            ("z_step_deg", float(self.z_step_spin.value())),
+            ("z_soft_limit_deg", float(self.z_limit_spin.value())),
+            ("z_enabled", self.z_follow_check.isChecked()),
+        )
+        for key, value in values:
+            self.config.set(key, value)
+        self._refresh_buttons()
+
+    @Slot()
+    def _capture_eye_spacing_target(self) -> None:
+        if self.latest_eye_spacing_ratio is None:
+            self._show_error("Não há rosto visível para calibrar a distância.")
+            return
+        self.eye_spacing_target_spin.setValue(self.latest_eye_spacing_ratio * 100.0)
+        self._set_status("Alvo da distância guardado a partir da posição atual.")
+
     # --------------------------------------------------------------- câmara
     @Slot()
     def _toggle_camera(self) -> None:
@@ -576,6 +805,8 @@ class MainWindow(QMainWindow):
             self.camera_btn.setText("Iniciar câmara")
             self.video_label.setText("Pré-visualização parada")
             self.face_label.setText("Rosto: —")
+            self.latest_eye_spacing_ratio = None
+            self.eye_spacing_label.setText("Separação dos olhos: —")
             self._refresh_buttons()
             return
 
@@ -596,18 +827,39 @@ class MainWindow(QMainWindow):
             )
         )
 
-    @Slot(float, float, bool)
-    def _on_face(self, error_x: float, error_y: float, has_face: bool) -> None:
+    @Slot(float, float, float, bool)
+    def _on_face(
+        self,
+        error_x: float,
+        error_y: float,
+        eye_spacing_ratio: float,
+        has_face: bool,
+    ) -> None:
         if has_face:
             self.latest_error = (error_x, error_y)
+            self.latest_eye_spacing_ratio = eye_spacing_ratio
             self.face_label.setText(
                 f"Olhos: X {error_x:+.3f}  Y {error_y:+.3f}  "
                 f"(alvo {self.config.get('target_x'):.2f}/{self.config.get('target_y'):.2f})"
             )
         else:
             self.latest_error = None
+            self.latest_eye_spacing_ratio = None
             self.face_label.setText("Rosto não detetado")
+        self._update_eye_spacing_label()
         self._refresh_buttons()
+
+    def _update_eye_spacing_label(self) -> None:
+        target = self.config.get("eye_spacing_target_ratio")
+        target_text = f"{target * 100:.1f}%" if target > 0 else "não definido"
+        if self.latest_eye_spacing_ratio is None:
+            current_text = "—"
+        else:
+            current_text = f"{self.latest_eye_spacing_ratio * 100:.1f}%"
+        self.eye_spacing_label.setText(
+            f"Separação dos olhos: atual {current_text} / alvo {target_text} "
+            "(% da largura da imagem)"
+        )
 
     # --------------------------------------------------------------- motores
     @Slot()
@@ -656,6 +908,7 @@ class MainWindow(QMainWindow):
             self._stop_follow()
             self.positions = {}
             self.manual_targets = {}
+            self.follow_targets = {}
             self.torque_states = {}
             self.hw_errors = {}
         self._refresh_buttons()
@@ -708,6 +961,97 @@ class MainWindow(QMainWindow):
         self._set_status(f"ID {dxl_id}: alvo {target:+.1f}° relativo ao zero.")
         self._update_motor_labels()
 
+    def _z_config_error(self, require_target: bool = False) -> str | None:
+        x_id = int(self.x_motor_combo.currentData())
+        y_id = int(self.y_motor_combo.currentData())
+        motor_a = int(self.z_motor_a_combo.currentData())
+        motor_b = int(self.z_motor_b_combo.currentData())
+        dir_a = int(self.z_motor_a_dir_combo.currentData())
+        dir_b = int(self.z_motor_b_dir_combo.currentData())
+
+        if motor_a == motor_b:
+            return "Os dois motores configurados para Z têm de ser diferentes."
+        if x_id == y_id:
+            return "X e Y têm de usar motores diferentes."
+        if motor_a in (x_id, y_id) or motor_b in (x_id, y_id):
+            return "Os motores Z têm de ser distintos dos motores X e Y."
+        if dir_a == 0 or dir_b == 0:
+            return "Configure e teste o sentido Z+ dos dois motores."
+        if self.motor_connected and (
+            motor_a not in self.positions or motor_b not in self.positions
+        ):
+            return "Um dos motores Z não foi detetado no barramento."
+        if require_target and self.config.get("eye_spacing_target_ratio") <= 0:
+            return "Defina primeiro a separação-alvo dos olhos."
+        return None
+
+    def _move_z_pair(self, direction: int, during_follow: bool) -> bool:
+        """Move os dois motores Z juntos; +1 aproxima, -1 afasta."""
+        error = self._z_config_error()
+        if error:
+            self._show_error(error)
+            return False
+
+        settings = (
+            (
+                int(self.z_motor_a_combo.currentData()),
+                int(self.z_motor_a_dir_combo.currentData()),
+                float(self.z_motor_a_scale_spin.value()),
+            ),
+            (
+                int(self.z_motor_b_combo.currentData()),
+                int(self.z_motor_b_dir_combo.currentData()),
+                float(self.z_motor_b_scale_spin.value()),
+            ),
+        )
+        targets = self.follow_targets if during_follow else self.manual_targets
+        step = float(self.z_step_spin.value())
+        limit = float(self.z_limit_spin.value())
+        proposed = []
+
+        for dxl_id, z_sign, scale in settings:
+            base = targets.get(dxl_id, self.positions.get(dxl_id))
+            if base is None:
+                self._show_error(f"Posição do motor Z ID {dxl_id} indisponível.")
+                return False
+            target = base + direction * z_sign * step * scale
+            if abs(target) > limit + 1e-9:
+                self._set_status(
+                    f"Limite Z atingido (±{limit:.1f}° relativos à posição ao ligar)."
+                )
+                return False
+            proposed.append((dxl_id, target))
+
+        for dxl_id, target in proposed:
+            targets[dxl_id] = target
+        self.move_pair_requested.emit(
+            proposed[0][0],
+            proposed[0][1],
+            proposed[1][0],
+            proposed[1][1],
+        )
+        self.last_z_command_at = time.monotonic()
+        self._update_motor_labels()
+        return True
+
+    def _jog_z(self, direction: int) -> None:
+        if not self.motor_connected:
+            self._show_error("Liga os motores primeiro.")
+            return
+        if self.follow_active:
+            self._show_error("Para a centragem antes de testar Z manualmente.")
+            return
+        camera_running = self.camera_worker is not None and self.camera_worker.isRunning()
+        if not camera_running or self.latest_eye_spacing_ratio is None:
+            self._show_error("Inicia a câmara e mantém o rosto visível para testar Z.")
+            return
+        if self._move_z_pair(direction, during_follow=False):
+            direction_text = "aproxima" if direction > 0 else "afasta"
+            self._set_status(
+                f"Comando Z para {direction_text}; confirma que a separação dos olhos "
+                "muda no sentido esperado."
+            )
+
     # ---------------------------------------------------------------- follow
     def _toggle_follow(self) -> None:
         if self.follow_active:
@@ -721,15 +1065,24 @@ class MainWindow(QMainWindow):
         if x_id == y_id:
             self._show_error("X e Y têm de ser motores diferentes.")
             return
+        if self.z_follow_check.isChecked():
+            z_error = self._z_config_error(require_target=True)
+            if z_error:
+                self._show_error(z_error)
+                return
         if self.latest_error is None:
             self._show_error("Rosto não visível; a centragem não foi iniciada.")
             return
 
+        motion_axes = "X/Y"
+        if self.z_follow_check.isChecked():
+            motion_axes += "/Z (aproximação)"
         answer = QMessageBox.warning(
             self,
             "Centragem",
-            "A centragem move os motores X e Y. Apoia o braço e mantém as pessoas "
-            "afastadas. Continuar?",
+            f"A centragem pode mover os eixos {motion_axes}. Apoia mecanicamente o "
+            "braço e mantém as pessoas afastadas. Confirma que os sentidos de Z "
+            "foram testados. Continuar?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -737,9 +1090,20 @@ class MainWindow(QMainWindow):
             return
 
         self.follow_targets = {
-            x_id: self.positions.get(x_id, 0.0),
-            y_id: self.positions.get(y_id, 0.0),
+            x_id: self.manual_targets.get(x_id, self.positions.get(x_id, 0.0)),
+            y_id: self.manual_targets.get(y_id, self.positions.get(y_id, 0.0)),
         }
+        if self.z_follow_check.isChecked():
+            z_id_a = int(self.z_motor_a_combo.currentData())
+            z_id_b = int(self.z_motor_b_combo.currentData())
+            self.follow_targets[z_id_a] = self.manual_targets.get(
+                z_id_a,
+                self.positions[z_id_a],
+            )
+            self.follow_targets[z_id_b] = self.manual_targets.get(
+                z_id_b,
+                self.positions[z_id_b],
+            )
         self.follow_active = True
         self.follow_timer.start()
         self.status_label.setText("Centragem ativa.")
@@ -773,15 +1137,30 @@ class MainWindow(QMainWindow):
             self.follow_targets[dxl_id] = target
             self.move_requested.emit(dxl_id, target)
 
+        if self.z_follow_check.isChecked() and self.latest_eye_spacing_ratio is not None:
+            target_spacing = self.config.get("eye_spacing_target_ratio")
+            spacing_error = target_spacing - self.latest_eye_spacing_ratio
+            z_deadband = self.config.get("eye_spacing_deadband_ratio")
+            update_period = self.config.get("z_update_period_ms") / 1000.0
+            if (
+                abs(spacing_error) > z_deadband
+                and time.monotonic() - self.last_z_command_at >= update_period
+            ):
+                # Eye spacing abaixo do alvo: rosto demasiado longe -> aproximar.
+                z_direction = 1 if spacing_error > 0 else -1
+                self._move_z_pair(z_direction, during_follow=True)
+
     def _stop_follow(self) -> None:
         self.follow_timer.stop()
         self.follow_active = False
+        self.manual_targets.update(self.follow_targets)
         self.status_label.setText("Centragem parada.")
         self._refresh_buttons()
 
     # ---------------------------------------------------------------- apoio
     def _refresh_buttons(self) -> None:
         camera_running = self.camera_worker is not None and self.camera_worker.isRunning()
+        has_face = self.latest_error is not None
         for dxl_id, (_label, minus, plus) in self.jog_buttons.items():
             enabled = (
                 self.motor_connected
@@ -791,14 +1170,51 @@ class MainWindow(QMainWindow):
             minus.setEnabled(enabled)
             plus.setEnabled(enabled)
 
+        self.capture_eye_spacing_btn.setEnabled(self.latest_eye_spacing_ratio is not None)
+        z_manual_enabled = (
+            self.motor_connected
+            and not self.follow_active
+            and camera_running
+            and has_face
+            and self._z_config_error() is None
+        )
+        self.z_retract_btn.setEnabled(z_manual_enabled)
+        self.z_approach_btn.setEnabled(z_manual_enabled)
+
+        z_follow_valid = (
+            not self.z_follow_check.isChecked()
+            or self._z_config_error(require_target=True) is None
+        )
         can_follow = (
             self.motor_connected
             and camera_running
-            and self.latest_error is not None
+            and has_face
             and int(self.x_motor_combo.currentData()) != int(self.y_motor_combo.currentData())
+            and z_follow_valid
         )
         self.follow_btn.setEnabled(self.follow_active or can_follow)
         self.follow_btn.setText("Parar centragem" if self.follow_active else "Iniciar centragem")
+        if self.z_follow_check.isChecked() and not z_follow_valid:
+            self.follow_btn.setToolTip(
+                self._z_config_error(require_target=True)
+                or "Configuração Z inválida."
+            )
+        else:
+            self.follow_btn.setToolTip("")
+
+        z_config_widgets = (
+            self.z_motor_a_combo,
+            self.z_motor_a_dir_combo,
+            self.z_motor_a_scale_spin,
+            self.z_motor_b_combo,
+            self.z_motor_b_dir_combo,
+            self.z_motor_b_scale_spin,
+            self.z_step_spin,
+            self.z_limit_spin,
+        )
+        for widget in z_config_widgets:
+            widget.setEnabled(not self.follow_active)
+        self.z_follow_check.setEnabled(not self.follow_active)
 
     @Slot(str)
     def _set_status(self, message: str) -> None:
