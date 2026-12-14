@@ -1,10 +1,8 @@
 """Centragem facial com 4 motores Dynamixel + webcam local (PySide6 simplificado).
 
-Lê a webcam, deteta o rosto com MediaPipe (left_eye = landmark 33,
-right_eye = landmark 263 e o ponto médio entre os dois olhos, como no notebook
-camera_only_codeV3.1.ipynb) e move DOIS dos quatro motores — um no eixo X (pan)
-e outro no Y (tilt), escolhidos em runtime — para manter o centro dos olhos no
-alvo (50% da largura, 42% da altura).
+Lê a webcam, deteta os olhos com MediaPipe (landmarks 33 e 263) e move DOIS dos
+quatro motores — um no eixo X (pan) e outro no Y (tilt), escolhidos em runtime —
+para manter o ponto médio dos olhos no alvo (50% da largura, 42% da altura).
 
 Reutiliza dxl_bus.py para toda a comunicação Dynamixel.
 """
@@ -14,6 +12,8 @@ import os
 import sys
 import urllib.request
 from pathlib import Path
+
+from app_config import Config
 
 import cv2
 import mediapipe as mp
@@ -45,24 +45,10 @@ MODEL_URL = (
 )
 
 MOTOR_IDS = (1, 2, 3, 4)
-DEFAULT_PORT = "COM4" if os.name == "nt" else "/dev/ttyACM0"
-DEFAULT_BAUD = 1_000_000
-
-SOFT_LIMIT_DEG = 30.0      # limites de movimento relativos ao zero ao ligar
-FOLLOW_PERIOD_MS = 100     # período do ciclo de centragem
-FOLLOW_DEADBAND = 0.015    # erro normalizado abaixo do qual não se move
-FOLLOW_STEP_DEG = 0.25     # passo por ciclo (ajustável na interface)
-MANUAL_STEP_DEG = 2.0      # passo dos botões - / +
-TARGET_X = 0.50            # alvo horizontal (centro da imagem)
-TARGET_Y = 0.42            # alvo vertical (como no notebook V3.1)
 
 # Landmarks do notebook V3.1
 LEFT_EYE_IDX = 33
 RIGHT_EYE_IDX = 263
-
-POSITION_GAINS = {"kp": 180, "kd": 0}
-WATCHDOG_MS = 1000
-PWM_LIMIT_DUTY = 1.0  # fração do PWM (1.0 = 100%) — teto de saída do controlador de posição
 
 
 class CameraWorker(QThread):
@@ -72,9 +58,9 @@ class CameraWorker(QThread):
     face_ready = Signal(float, float, bool)  # error_x, error_y, has_face
     status = Signal(str)
 
-    def __init__(self, camera_index: int):
+    def __init__(self, config: Config):
         super().__init__()
-        self.camera_index = camera_index
+        self.config = config
 
     @staticmethod
     def _ensure_model() -> Path:
@@ -91,6 +77,9 @@ class CameraWorker(QThread):
         cap = None
         try:
             self._ensure_model()
+            camera_index = self.config.get("camera_index")
+            target_x = self.config.get("target_x")
+            target_y = self.config.get("target_y")
             options = vision.FaceLandmarkerOptions(
                 base_options=python.BaseOptions(model_asset_path=str(MODEL_PATH)),
                 num_faces=1,
@@ -98,11 +87,11 @@ class CameraWorker(QThread):
             )
             detector = vision.FaceLandmarker.create_from_options(options)
 
-            cap = cv2.VideoCapture(self.camera_index)
+            cap = cv2.VideoCapture(camera_index)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not cap.isOpened():
-                raise IOError(f"Não foi possível abrir a webcam {self.camera_index}")
-            self.status.emit(f"Webcam {self.camera_index} ligada")
+                raise IOError(f"Não foi possível abrir a webcam {camera_index}")
+            self.status.emit(f"Webcam {camera_index} ligada")
 
             while not self.isInterruptionRequested():
                 ok, frame = cap.read()
@@ -111,7 +100,7 @@ class CameraWorker(QThread):
                     continue
 
                 h, w = frame.shape[:2]
-                target = (int(w * TARGET_X), int(h * TARGET_Y))
+                target = (int(w * target_x), int(h * target_y))
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 result = detector.detect(
@@ -128,8 +117,8 @@ class CameraWorker(QThread):
                         (left_eye[0] + right_eye[0]) // 2,
                         (left_eye[1] + right_eye[1]) // 2,
                     )
-                    error_x = eye_mid[0] / w - TARGET_X
-                    error_y = eye_mid[1] / h - TARGET_Y
+                    error_x = eye_mid[0] / w - target_x
+                    error_y = eye_mid[1] / h - target_y
 
                     cv2.circle(frame, left_eye, 6, (0, 255, 0), -1)
                     cv2.circle(frame, right_eye, 6, (0, 255, 0), -1)
@@ -183,8 +172,9 @@ class MotorWorker(QObject):
     error = Signal(str)
     states_ready = Signal(object)
 
-    def __init__(self):
+    def __init__(self, config: Config):
         super().__init__()
+        self.config = config
         self.bus = None
         self.ids = ()
         self.zero = {}      # id -> posição (rad) no momento de ligar
@@ -215,17 +205,21 @@ class MotorWorker(QObject):
             self.zero = {}
             for dxl_id in self.ids:
                 bus.set_mode(dxl_id, MODE["POSITION"])
-                bus.set_position_gains(dxl_id, **POSITION_GAINS)
+                bus.set_position_gains(
+                    dxl_id,
+                    kp=self.config.get("pos_kp"),
+                    kd=self.config.get("pos_kd"),
+                )
                 bus.no_profile(dxl_id)
                 # Dar ao controlador de posição autoridade de saída para vencer
                 # a gravidade (o PWM_LIMIT em EEPROM pode ter ficado baixo de
                 # sessões anteriores; por omissão os motores estavam a 30%).
-                bus.set_pwm_limit(dxl_id, PWM_LIMIT_DUTY)
-                bus.command_pwm(dxl_id, PWM_LIMIT_DUTY)
+                bus.set_pwm_limit(dxl_id, self.config.get("pwm_limit_duty"))
+                bus.command_pwm(dxl_id, self.config.get("pwm_limit_duty"))
                 bus.clear_bus_watchdog(dxl_id)  # recuperar de um disparo anterior
                 q = bus.read_position(dxl_id)
                 bus.command_position(dxl_id, q)   # objetivo = posição atual (sem salto)
-                bus.set_bus_watchdog(dxl_id, WATCHDOG_MS)
+                bus.set_bus_watchdog(dxl_id, self.config.get("watchdog_ms"))
                 bus.torque(dxl_id, True)
                 self.zero[dxl_id] = q
 
@@ -283,7 +277,8 @@ class MotorWorker(QObject):
         if dxl_id not in self.ids:
             self.error.emit(f"Motor ID {dxl_id} não detetado.")
             return
-        rel = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, relative_deg))
+        soft_limit = self.config.get("soft_limit_deg")
+        rel = max(-soft_limit, min(soft_limit, relative_deg))
         target = self.zero[dxl_id] + math.radians(rel)
         # Proteger o intervalo de posição de uma volta (modo single-turn).
         eps = 2 * math.pi / 4096
@@ -296,7 +291,7 @@ class MotorWorker(QObject):
             )
             self.bus.clear_bus_watchdog(dxl_id)
             self.bus.command_position(dxl_id, target)
-            self.bus.set_bus_watchdog(dxl_id, WATCHDOG_MS)
+            self.bus.set_bus_watchdog(dxl_id, self.config.get("watchdog_ms"))
             if not torque:
                 # O watchdog (ou outra causa) pode ter desligado o torque;
                 # volta a ligá-lo depois de escrever o objetivo, sem salto.
@@ -332,8 +327,9 @@ class MainWindow(QMainWindow):
     connect_requested = Signal(str, int)
     disconnect_requested = Signal()
 
-    def __init__(self):
+    def __init__(self, config: Config):
         super().__init__()
+        self.config = config
         self.setWindowTitle("RobMed — Centragem facial")
         self.resize(1280, 840)
 
@@ -348,7 +344,7 @@ class MainWindow(QMainWindow):
         self.latest_error = None     # (error_x, error_y) ou None
 
         self.motor_thread = QThread(self)
-        self.motor_worker = MotorWorker()
+        self.motor_worker = MotorWorker(self.config)
         self.motor_worker.moveToThread(self.motor_thread)
         self.connect_requested.connect(self.motor_worker.connect_bus)
         self.disconnect_requested.connect(self.motor_worker.disconnect_bus)
@@ -360,10 +356,12 @@ class MainWindow(QMainWindow):
         self.motor_thread.start()
 
         self.follow_timer = QTimer(self)
-        self.follow_timer.setInterval(FOLLOW_PERIOD_MS)
+        self.follow_timer.setInterval(self.config.get("follow_period_ms"))
         self.follow_timer.timeout.connect(self._follow_tick)
 
         self._build_ui()
+        self._apply_config()
+        self._connect_config_signals()
         self.refresh_ports()
 
     # ------------------------------------------------------------------ UI
@@ -385,13 +383,11 @@ class MainWindow(QMainWindow):
         bus_row = QHBoxLayout(bus_box)
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)
-        self.port_combo.setCurrentText(DEFAULT_PORT)
         refresh_btn = QPushButton("Atualizar portas")
         refresh_btn.clicked.connect(self.refresh_ports)
         self.baud_combo = QComboBox()
         for baud in (57600, 115200, 1_000_000):
             self.baud_combo.addItem(f"{baud:,}".replace(",", " "), baud)
-        self.baud_combo.setCurrentIndex(self.baud_combo.findData(DEFAULT_BAUD))
         self.connect_btn = QPushButton("Ligar motores")
         self.connect_btn.clicked.connect(self._toggle_connection)
         self.bus_label = QLabel("Motores desligados")
@@ -408,7 +404,6 @@ class MainWindow(QMainWindow):
         cam_row = QHBoxLayout(cam_box)
         self.camera_spin = QSpinBox()
         self.camera_spin.setRange(0, 9)
-        self.camera_spin.setValue(0)
         self.camera_btn = QPushButton("Iniciar câmara")
         self.camera_btn.clicked.connect(self._toggle_camera)
         cam_row.addWidget(QLabel("Webcam índice:"))
@@ -454,7 +449,6 @@ class MainWindow(QMainWindow):
         self.follow_step_spin.setSingleStep(0.05)
         self.follow_step_spin.setDecimals(2)
         self.follow_step_spin.setSuffix("°")
-        self.follow_step_spin.setValue(FOLLOW_STEP_DEG)
         step_row.addWidget(self.follow_step_spin)
         step_row.addStretch(1)
         assign_layout.addLayout(step_row)
@@ -515,6 +509,61 @@ class MainWindow(QMainWindow):
         row.addWidget(dir_combo)
         return row
 
+    # ------------------------------------------------------ configuração
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, data: int) -> None:
+        idx = combo.findData(data)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _apply_config(self) -> None:
+        """Preenche os widgets com os valores validados da configuração."""
+        port = self.config.get("port")
+        if port:
+            self.port_combo.setCurrentText(port)
+        self._set_combo_by_data(self.baud_combo, self.config.get("baud"))
+        self.camera_spin.setValue(self.config.get("camera_index"))
+        self._set_combo_by_data(self.x_motor_combo, self.config.get("x_motor_id"))
+        self._set_combo_by_data(self.x_dir_combo, self.config.get("x_dir"))
+        self._set_combo_by_data(self.y_motor_combo, self.config.get("y_motor_id"))
+        self._set_combo_by_data(self.y_dir_combo, self.config.get("y_dir"))
+        self.follow_step_spin.setValue(self.config.get("follow_step_deg"))
+
+    def _connect_config_signals(self) -> None:
+        """Guarda automaticamente cada alteração através da abstração Config."""
+        self.port_combo.currentIndexChanged.connect(self._save_port)
+        self.port_combo.lineEdit().editingFinished.connect(self._save_port)
+        self.baud_combo.currentIndexChanged.connect(self._save_baud)
+        self.camera_spin.valueChanged.connect(self._save_camera_index)
+        self.x_motor_combo.currentIndexChanged.connect(self._save_axis)
+        self.x_dir_combo.currentIndexChanged.connect(self._save_axis)
+        self.y_motor_combo.currentIndexChanged.connect(self._save_axis)
+        self.y_dir_combo.currentIndexChanged.connect(self._save_axis)
+        self.follow_step_spin.valueChanged.connect(self._save_follow_step)
+
+    def _save_port(self) -> None:
+        text = self.port_combo.currentText().strip()
+        if text:
+            self.config.set("port", text)
+
+    def _save_baud(self) -> None:
+        data = self.baud_combo.currentData()
+        if data is not None:
+            self.config.set("baud", int(data))
+
+    def _save_camera_index(self, value: int) -> None:
+        self.config.set("camera_index", int(value))
+
+    def _save_axis(self) -> None:
+        if self.x_motor_combo.currentData() is not None:
+            self.config.set("x_motor_id", int(self.x_motor_combo.currentData()))
+            self.config.set("x_dir", int(self.x_dir_combo.currentData()))
+            self.config.set("y_motor_id", int(self.y_motor_combo.currentData()))
+            self.config.set("y_dir", int(self.y_dir_combo.currentData()))
+
+    def _save_follow_step(self, value: float) -> None:
+        self.config.set("follow_step_deg", float(value))
+
     # --------------------------------------------------------------- câmara
     @Slot()
     def _toggle_camera(self) -> None:
@@ -530,7 +579,7 @@ class MainWindow(QMainWindow):
             self._refresh_buttons()
             return
 
-        self.camera_worker = CameraWorker(self.camera_spin.value())
+        self.camera_worker = CameraWorker(self.config)
         self.camera_worker.frame_ready.connect(self._show_frame)
         self.camera_worker.face_ready.connect(self._on_face)
         self.camera_worker.status.connect(self._set_status)
@@ -552,7 +601,8 @@ class MainWindow(QMainWindow):
         if has_face:
             self.latest_error = (error_x, error_y)
             self.face_label.setText(
-                f"Olhos: X {error_x:+.3f}  Y {error_y:+.3f}  (alvo {TARGET_X:.2f}/{TARGET_Y:.2f})"
+                f"Olhos: X {error_x:+.3f}  Y {error_y:+.3f}  "
+                f"(alvo {self.config.get('target_x'):.2f}/{self.config.get('target_y'):.2f})"
             )
         else:
             self.latest_error = None
@@ -562,7 +612,7 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------------- motores
     @Slot()
     def refresh_ports(self) -> None:
-        current = self.port_combo.currentText().strip()
+        current = self.port_combo.currentText().strip() or self.config.get("port")
         try:
             from serial.tools import list_ports
 
@@ -579,7 +629,7 @@ class MainWindow(QMainWindow):
         elif ports:
             self.port_combo.setCurrentIndex(0)
         else:
-            self.port_combo.addItem(DEFAULT_PORT)
+            self.port_combo.addItem(self.config.get("port"))
 
     def _toggle_connection(self) -> None:
         if self.follow_active:
@@ -647,9 +697,11 @@ class MainWindow(QMainWindow):
         base = self.manual_targets.get(dxl_id)
         if base is None:
             base = self.positions[dxl_id]
-        target = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, base + direction * MANUAL_STEP_DEG))
+        soft_limit = self.config.get("soft_limit_deg")
+        step = self.config.get("manual_step_deg")
+        target = max(-soft_limit, min(soft_limit, base + direction * step))
         if abs(target - base) < 1e-6:
-            self._set_status(f"ID {dxl_id}: limite atingido (±{SOFT_LIMIT_DEG:.0f}°).")
+            self._set_status(f"ID {dxl_id}: limite atingido (±{soft_limit:.0f}°).")
             return
         self.manual_targets[dxl_id] = target
         self.move_requested.emit(dxl_id, target)
@@ -705,17 +757,19 @@ class MainWindow(QMainWindow):
 
         error_x, error_y = self.latest_error
         step = float(self.follow_step_spin.value())
+        deadband = self.config.get("follow_deadband")
+        soft_limit = self.config.get("soft_limit_deg")
         x_id = int(self.x_motor_combo.currentData())
         x_dir = int(self.x_dir_combo.currentData())
         y_id = int(self.y_motor_combo.currentData())
         y_dir = int(self.y_dir_combo.currentData())
 
         for dxl_id, axis_error, direction in ((x_id, error_x, x_dir), (y_id, error_y, y_dir)):
-            if abs(axis_error) < FOLLOW_DEADBAND:
+            if abs(axis_error) < deadband:
                 continue
             delta = direction * math.copysign(step, axis_error)
             target = self.follow_targets[dxl_id] + delta
-            target = max(-SOFT_LIMIT_DEG, min(SOFT_LIMIT_DEG, target))
+            target = max(-soft_limit, min(soft_limit, target))
             self.follow_targets[dxl_id] = target
             self.move_requested.emit(dxl_id, target)
 
@@ -784,7 +838,8 @@ class MainWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    window = MainWindow()
+    config = Config()
+    window = MainWindow(config)
     window.show()
     return app.exec()
 

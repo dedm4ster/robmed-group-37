@@ -1,0 +1,185 @@
+"""Configuração persistente da aplicação (RobMed centragem facial).
+
+Centraliza TODAS as definições num único sítio, carregando-as de um ficheiro
+JSON legível e gravando automaticamente cada alteração de forma atómica.
+
+Localização (dados do utilizador, não a pasta do projeto):
+  - Linux:   $XDG_DATA_HOME/robotgui/config.json  (fallback ~/.local/share/robotgui)
+  - Windows: %LOCALAPPDATA%/robotgui/config.json
+  - macOS:   ~/Library/Application Support/robotgui/config.json
+
+Cada campo tem um valor por omissão, um tipo e limites. Valores ausentes ou
+inválidos são substituídos por um valor seguro, por isso a aplicação nunca
+falha por causa de um ficheiro de configuração corrompido ou editado à mão.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+APP_NAME = "robotgui"
+
+
+# ---------------------------------------------------------------------- paths
+def _data_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            base = str(Path.home() / "AppData" / "Local")
+        return Path(base) / APP_NAME
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    base = os.environ.get("XDG_DATA_HOME")
+    if not base:
+        base = str(Path.home() / ".local" / "share")
+    return Path(base) / APP_NAME
+
+
+def config_path() -> Path:
+    return _data_dir() / "config.json"
+
+
+# ------------------------------------------------------------- coercions
+# Cada coerção devolve `default` quando o valor bruto é inválido, em vez de
+# lançar exceções. Assim a aplicação nunca crasha por causa da configuração.
+
+def _int(value: Any, default: int, lo: int | None = None, hi: int | None = None) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return default
+    if lo is not None and v < lo:
+        return default
+    if hi is not None and v > hi:
+        return default
+    return v
+
+
+def _float(value: Any, default: float, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v):
+        return default
+    if lo is not None and v < lo:
+        return default
+    if hi is not None and v > hi:
+        return default
+    return v
+
+
+def _str(value: Any, default: str) -> str:
+    if not isinstance(value, str):
+        return default
+    v = value.strip()
+    return v if v else default
+
+
+def _choice(value: Any, default: int, allowed: tuple[int, ...]) -> int:
+    v = _int(value, default)
+    return v if v in allowed else default
+
+
+def _default_port() -> str:
+    return "COM4" if os.name == "nt" else "/dev/ttyACM0"
+
+
+# ------------------------------------------------------------------- schema
+class Field:
+    """Definição de um campo: chave, valor por omissão e coerção segura."""
+
+    __slots__ = ("key", "default", "coerce")
+
+    def __init__(self, key: str, default: Any, coerce: Callable[[Any, Any], Any]):
+        self.key = key
+        self.default = default
+        self.coerce = coerce
+
+
+def _fields() -> tuple[Field, ...]:
+    return (
+        # --- definições editáveis na interface ---------------------------
+        Field("port", _default_port(), _str),
+        Field("baud", 1_000_000, lambda v, d: _choice(v, d, (57600, 115200, 1_000_000))),
+        Field("camera_index", 0, lambda v, d: _int(v, d, 0, 9)),
+        Field("x_motor_id", 1, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
+        Field("x_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
+        Field("y_motor_id", 2, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
+        Field("y_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
+        Field("follow_step_deg", 0.25, lambda v, d: _float(v, d, 0.05, 2.0)),
+        # --- afinação (guardada, editável à mão no JSON) -----------------
+        Field("soft_limit_deg", 30.0, lambda v, d: _float(v, d, 1.0, 170.0)),
+        Field("follow_period_ms", 100, lambda v, d: _int(v, d, 20, 2000)),
+        Field("follow_deadband", 0.015, lambda v, d: _float(v, d, 0.0, 0.5)),
+        Field("manual_step_deg", 2.0, lambda v, d: _float(v, d, 0.05, 30.0)),
+        Field("target_x", 0.50, lambda v, d: _float(v, d, 0.0, 1.0)),
+        Field("target_y", 0.42, lambda v, d: _float(v, d, 0.0, 1.0)),
+        Field("pos_kp", 180, lambda v, d: _int(v, d, 0, 2000)),
+        Field("pos_kd", 0, lambda v, d: _int(v, d, 0, 10000)),
+        Field("watchdog_ms", 1000, lambda v, d: _int(v, d, 0, 65535)),
+        Field("pwm_limit_duty", 1.0, lambda v, d: _float(v, d, 0.0, 1.0)),
+    )
+
+
+# ------------------------------------------------------------------- config
+class Config:
+    """Lê, valida e guarda a configuração. Único ponto de acesso às definições."""
+
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path is not None else config_path()
+        self._fields: dict[str, Field] = {f.key: f for f in _fields()}
+        self._values: dict[str, Any] = {f.key: f.default for f in self._fields.values()}
+        self.load()
+
+    def load(self) -> None:
+        raw: Any = {}
+        try:
+            if self.path.is_file():
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        for key, field in self._fields.items():
+            self._values[key] = field.coerce(raw.get(key), field.default)
+
+    def get(self, key: str) -> Any:
+        return self._values[key]
+
+    def __getitem__(self, key: str) -> Any:
+        return self._values[key]
+
+    def set(self, key: str, value: Any) -> None:
+        """Valida e grava imediatamente. Chaves desconhecidas são rejeitadas."""
+        field = self._fields.get(key)
+        if field is None:
+            raise KeyError(f"Configuração desconhecida: {key!r}")
+        self._values[key] = field.coerce(value, self._values[key])
+        self.save()
+
+    def save(self) -> None:
+        """Escrita atómica: nunca deixa o ficheiro pela metade."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(
+                json.dumps(self._values, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.path)
+        except OSError:
+            # Falha ao gravar não deve impedir a aplicação de funcionar.
+            pass
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(self._values)

@@ -1,58 +1,79 @@
-# Medical Robotics 2026
+# RobMed — Grupo 37
 
-This is the student repository for **Medical Robotics (Robótica Médica)** at the Faculty of Sciences of the University of Lisbon (**FCUL**). It contains the instructions, notebooks, code, and supporting files for the course's practical work. New material will be published progressively during the semester.
+Repositório do projeto do Grupo 37 para Robótica Médica. Reúne a aplicação Qt
+de centragem facial para um braço Dynamixel e os materiais práticos da cadeira.
 
-Medical robotics lies at the intersection of computing, engineering, and medicine. The course examines how robotic systems are used in surgery, image-guided intervention, rehabilitation, and patient assistance. It combines robotics fundamentals with the technical, clinical, ethical, and societal questions raised by medical applications.
+## Projeto
 
-## Course information
+A aplicação `project/face_centering.py` usa uma webcam local e MediaPipe para
+detetar o ponto médio dos olhos (landmarks 33 e 263). O utilizador seleciona
+dois dos quatro motores Dynamixel XL430 para os eixos X (pan) e Y (tilt), com
+sentido configurável. O alvo é 50% da largura e 42% da altura da imagem.
 
-| | |
+O acesso Dynamixel reutiliza `project/dxl_bus.py`. A aplicação não liga os
+motores nem inicia a câmara automaticamente: cada subsistema é iniciado pela
+interface.
+
+### Executar em Linux
+
+É necessário Python 3.11. Na pasta `project/`, cria o ambiente e instala as
+dependências testadas:
+
+```bash
+cd project
+./setup_venv_linux.sh
+.venv311/bin/python face_centering.py
+```
+
+O script instala MediaPipe 0.10.21, OpenCV 4.11.0 e NumPy 1.26.4. Esta
+combinação foi testada com a webcam e o detector facial; MediaPipe 1.4.0
+terminava com `SIGKILL` durante a inicialização do detector.
+
+Para testar apenas a imagem da webcam, sem MediaPipe ou motores:
+
+```bash
+.venv311/bin/python camera_preview.py
+```
+
+No Linux, a câmara predefinida é `/dev/video0`; outro dispositivo pode ser
+indicado com `--device /dev/videoN`.
+
+### Executar em Windows
+
+Instala Python 3.11 e, numa janela PowerShell:
+
+```powershell
+cd project
+py -3.11 -m venv .venv311
+.\.venv311\Scripts\python.exe -m pip install -r requirements-gui.txt
+.\.venv311\Scripts\python.exe face_centering.py
+```
+
+A webcam predefinida é o índice `0`. O porto Dynamixel pode ser escolhido na
+interface.
+
+### Configuração e segurança
+
+As opções da interface são guardadas automaticamente num JSON na pasta de
+dados do utilizador: `~/.local/share/robotgui/config.json` (ou
+`$XDG_DATA_HOME/robotgui/config.json`) em Linux e
+`%LOCALAPPDATA%/robotgui/config.json` em Windows.
+
+**Segurança:** apoia mecanicamente o braço antes de ligar o torque. Quando o
+torque é desligado, o braço pode ceder sob gravidade. Mantém pessoas e mãos
+afastadas da zona de movimento; a aplicação não substitui uma paragem de
+emergência física e não é um dispositivo médico.
+
+## Estrutura do repositório
+
+| Pasta | Conteúdo |
 |---|---|
-| **Department** | Department of Informatics, FCUL |
-| **Instructor** | João Bimbo |
-| **Level** | Master's (2nd cycle) |
-| **Semester** | Second semester |
-| **Credits** | 6 ECTS |
-| **Practical groups** | 2–3 students |
+| `project/` | GUI PySide6, barramento Dynamixel, configuração e scripts de instalação/teste |
+| `week-N/` | Notebooks e código das atividades semanais da cadeira |
 
-## Learning outcomes
+## Materiais da cadeira
 
-By the end of the course, students should be able to:
-
-- explain the principal medical applications of robotic systems;
-- apply robotics methods including kinematics, control, and visual servoing;
-- analyse the capabilities and limitations of surgical robots;
-- select suitable robotic approaches for different medical applications;
-- design and implement assistive-robotics solutions with patient needs in mind; and
-- discuss the ethical and societal implications of autonomous medical systems.
-
-## Assessment
-
-| Component | Weight |
-|---|---:|
-| Written examination | 40% |
-| Final project | 40% |
-| Weekly reports | 20% |
-
-A minimum grade of 9.5/20 is required in both the written examination and the final project.
-
-## Weekly materials
-
-This table will be updated as each week's material is released.
-
-| Week | Theory | Practical work | Materials |
-|---:|---|---|---|
-| 1 | Introduction to medical robotics | Environment setup and introduction to PyBullet | [Week 1](week-1/) |
-| 2 | Robot Kinematics | Compute Forward and Inverse Kinematics | [Week 2](week-2/) |
-| 3 | Robot Control | PID Control Gravity Compensation, Computed Torque | [Week 3](week-3/) |
-| 4 | Vision Guided Interventions | Surgical Robotics: Visual Servoing |  [Week 4](week-4/) |
-
-## Using this repository
-
-Begin with [Week 1 — Environment Setup](week-1/README.md). Each group maintains one shared repository for the semester and submits its work to Moodle as a Git bundle. The collaboration, update, and submission workflow is explained in the [Git introduction](week-1/git-intro.md).
-
-Keep the code, notebooks, and report material requested for each session inside its corresponding `week-N/` folder.
-
-## Getting help
-
-For installation problems, consult the troubleshooting section in the [Week 1 guide](week-1/README.md#troubleshooting). If the problem remains, contact the instructor with the exact error message or a screenshot and indicate your operating system.
+O repositório também contém os materiais práticos de Robótica Médica da
+Faculdade de Ciências da Universidade de Lisboa. Cada pasta `week-N/` mantém
+os notebooks e código dessa semana. O guia inicial está em
+[`week-1/README.md`](week-1/README.md).
