@@ -10,20 +10,31 @@ detetar o ponto médio dos olhos (landmarks 33 e 263). O utilizador seleciona
 os motores Dynamixel XL430 para os eixos X (pan) e Y (tilt), com sentido
 configurável. O alvo é 50% da largura e 42% da altura da imagem.
 
-Opcionalmente, um par de motores Z pode aproximar ou afastar o braço para
-manter a separação aparente entre os olhos num alvo configurável (% da largura
-da imagem). O alvo pode ser capturado a partir da distância desejada. O Z usa
-passos coordenados e limitados dos motores selecionados; os sentidos devem ser
-testados antes de ativar o seguimento automático. A separação dos olhos é uma
-estimativa relativa (sensível à rotação da cabeça), não uma distância métrica em
+Opcionalmente, o par Z é modelado como um braço planar de dois elos:
+`L1=13 cm` (ombro, ID3) e `L2=11 cm` (cotovelo, ID2). A separação aparente
+entre os olhos continua a ser o sinal de erro; um ganho converte esse erro num
+pequeno deslocamento de alcance em Z, e a cinemática inversa calcula os dois
+ângulos mantendo a altura atual. A separação dos olhos é uma referência visual
+relativa (sensível à rotação da cabeça), não uma distância métrica em
 centímetros; para medir, mantém o rosto de frente para a câmara.
 
-Para configurar Z, inicia a câmara, coloca a pessoa à distância pretendida e
-carrega em **Usar atual como alvo**. Configura o par de motores e os sentidos
-para que **Z+** aumente a separação medida; valida com **Z+ Aproximar** e
-**Z− Afastar** em passos pequenos antes de ativar **Controlar distância
-automaticamente**. O par inicial é IDs 2 e 3, mas a atribuição e a escala de
-cada junta podem ser ajustadas na interface.
+Os objetivos Z são acumulados a partir do último alvo comandado para ajudar a
+vencer o atrito estático. A diferença entre o alvo e o encoder fica limitada a
+3° (sem ultrapassar o limite angular Z configurado). O diagnóstico distingue o
+Sync Write transmitido das leituras de `GOAL_POSITION`, `PRESENT_POSITION` e
+torque dos motores e mostra também PWM/esforço. Os motores Z usam Kp de posição
+640 por omissão; X/Y mantêm o Kp configurado (180 por omissão). A transmissão,
+por si só, não prova que o motor se moveu.
+
+Para configurar Z, seleciona o sinal angular de cada junta. Com o torque
+desligado, estende e alinha os dois elos horizontalmente na direção +Z; liga os
+motores e carrega em **Calibrar zero cinemático**. Esta pose é a extensão máxima.
+Depois, desliga os motores, coloca o braço numa pose ligeiramente dobrada e
+volta a ligá-los para deixar margem de movimento nos dois sentidos. Apoia o
+braço durante estes passos. Coloca a pessoa à distância pretendida e carrega em
+**Usar atual como alvo**. Confirma os sentidos com movimentos Z pequenos antes
+de ativar o seguimento automático. Os limites angulares continuam relativos à
+posição dos motores ao ligar.
 
 O acesso Dynamixel reutiliza `project/dxl_bus.py`. A aplicação não liga os
 motores nem inicia a câmara automaticamente: cada subsistema é iniciado pela
