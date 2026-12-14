@@ -48,7 +48,12 @@ fi
 VENV_PYTHON="${VENV_DIR}/bin/python"
 
 "${VENV_PYTHON}" -m pip install --upgrade pip
-"${VENV_PYTHON}" -m pip install -r "${PROJECT_DIR}/requirements-gui.txt"
+"${VENV_PYTHON}" -m pip install \
+    "PySide6>=6.8" \
+    "mediapipe==0.10.21" \
+    "opencv-contrib-python==4.11.0.86" \
+    "numpy==1.26.4" \
+    "dynamixel-sdk>=3.7"
 "${VENV_PYTHON}" -m pip check
 
 cat <<EOF

@@ -45,12 +45,14 @@ Instala Python 3.11 e, numa janela PowerShell:
 ```powershell
 cd project
 py -3.11 -m venv .venv311
-.\.venv311\Scripts\python.exe -m pip install -r requirements-gui.txt
+.\.venv311\Scripts\python.exe -m pip install --upgrade pip
+.\.venv311\Scripts\python.exe -m pip install "PySide6>=6.8" "mediapipe==0.10.21" "opencv-contrib-python==4.11.0.86" "numpy==1.26.4" "dynamixel-sdk>=3.7"
 .\.venv311\Scripts\python.exe face_centering.py
 ```
 
 A webcam predefinida é o índice `0`. O porto Dynamixel pode ser escolhido na
-interface.
+interface. O modelo `face_landmarker.task` é descarregado automaticamente na
+primeira inicialização da câmara e não precisa de ser incluído no repositório.
 
 ### Configuração e segurança
 
