@@ -56,8 +56,6 @@ alcance usa a separação aparente dos olhos e a cinemática diferencial de um
 modelo planar de dois elos. O relatório resume a arquitetura, a metodologia,
 a comunicação, a configuração e as limitações do protótipo.
 
-\textbf{Palavras-chave:} seguimento facial, controlo visual, Dynamixel,
-cinemática diferencial.
 \end{abstract}
 
 \section{Introdução}
@@ -76,7 +74,13 @@ e os seus utilitários, não esses materiais didáticos.
 
 \section{Hardware}
 
-Foram usados \textbf{4 × Dynamixel XL430} \cite{robotis_xl430}.
+Foram usados \textbf{4 × Dynamixel XL430} \cite{robotis_xl430}. Dos ficheiros
+3D do \path{OpenMANIPULATOR-X} da ROBOTIS, reutilizaram-se apenas os dois
+\textit{link frames}, longo e curto \cite{robotis_openmanipulator_x}. Os
+suportes e as restantes peças de encaixe dos motores foram desenhados
+especificamente para este projeto.
+
+\textbf{Falta aqui o podelo da camera e do computador}
 
 \section{Arquitetura e módulos}
 
@@ -103,33 +107,6 @@ sinais Qt \cite{pyside6}.
   \end{tikzpicture}
   \caption{Fluxo de perceção, controlo e troca de comandos/estado.}
   \label{fig:arquitetura}
-\end{figure}
-
-\begin{figure}[ht]
-  \centering
-  \begin{tikzpicture}[scale=0.82, every node/.style={transform shape}]
-    \coordinate (S) at (0,0);
-    \coordinate (E) at (3.1,1.45);
-    \coordinate (T) at (5.8,0.65);
-    \draw[thick] (-0.45,-0.35) -- (0.45,-0.35);
-    \draw[thick] (0,-0.35) -- (S);
-    \draw[very thick] (S) -- (E) node[midway,above] {$L_1=13$ cm};
-    \draw[very thick] (E) -- (T) node[midway,above] {$L_2=11$ cm};
-    \fill (S) circle (2.2pt);
-    \fill (E) circle (2.2pt);
-    \fill (T) circle (2.2pt);
-    \node[below left,align=center] at (S) {Ombro\\ID 3};
-    \node[above right,align=center] at (E) {Cotovelo\\ID 2};
-    \node[right,align=left] at (T) {extremidade\\do braço};
-    \node[draw,rounded corners,align=center] (orientacao) at (-2.0,1.35)
-      {Orientação X/Y\\Pan: ID 4\\Tilt: ID 1};
-    \draw[dashed,->] (orientacao.east) -- (S);
-    \draw[->] (-0.1,-1.0) -- (1.5,-1.0) node[right] {$+Z$ (alcance)};
-  \end{tikzpicture}
-  \caption{Papéis funcionais dos quatro motores. Os IDs 3 (ombro) e 2
-  (cotovelo) são os valores Z predefinidos; o mapeamento Z pode ser alterado
-  na interface. Esquema conceptual, não à escala nem construtivo.}
-  \label{fig:motores}
 \end{figure}
 
 \begin{center}
@@ -320,10 +297,7 @@ validado para uso clínico.
 
 \section{Conclusão}
 
-A avaliação experimental deverá recolher dados reprodutíveis para medir erro e
-latência e testar o efeito da iluminação e da pose da cabeça. Como não há
-registos desses ensaios no repositório, o relatório não atribui resultados
-quantitativos ao protótipo.
+\textbf{Falta fazer isto}
 
 \renewcommand{\refname}{Bibliografia}
 \bibliographystyle{plain}
