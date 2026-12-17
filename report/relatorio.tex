@@ -1,0 +1,332 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[portuguese]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+
+\hypersetup{
+  pdftitle={Sistema de centragem facial com braço robótico},
+  pdfauthor={Grupo 37},
+  pdfsubject={Relatório de projeto de Robótica Médica}
+}
+\setlength{\parskip}{0.35em}
+\setlength{\parindent}{0pt}
+\renewcommand{\refname}{Bibliografia}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!55!black},
+  commentstyle=\color{gray!70!black},
+  frame=single,
+  breaklines=true,
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true
+}
+
+\tikzset{
+  bloco/.style={draw,rounded corners,align=center,minimum height=0.9cm,
+    text width=2.7cm,inner sep=4pt},
+  seta/.style={-{Stealth[length=2mm]},thick}
+}
+
+\title{\textbf{Sistema de centragem facial com braço robótico}\\
+\large Relatório de projeto -- Robótica Médica}
+\author{Grupo 37\\Faculdade de Ciências, Universidade de Lisboa}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Descreve-se uma aplicação que deteta os olhos numa imagem e comanda os eixos de
+orientação de um braço robótico para centrar o rosto. Um controlo opcional de
+alcance usa a separação aparente dos olhos e a cinemática diferencial de um
+modelo planar de dois elos. O relatório resume a arquitetura, a metodologia,
+a comunicação, a configuração e as limitações do protótipo.
+
+\textbf{Palavras-chave:} seguimento facial, controlo visual, Dynamixel,
+cinemática diferencial.
+\end{abstract}
+
+\section{Introdução}
+
+O projeto trata a centragem facial como um problema de perceção e controlo: a
+posição dos olhos na imagem define um erro visual, convertido em incrementos
+angulares dos motores. A aplicação em \path{project/} combina interface
+PySide6/Qt, OpenCV, MediaPipe e comunicação Dynamixel. O modo Z opcional
+utiliza a separação aparente dos olhos como sinal de controlo do alcance
+\cite{robmed_grupo37}.
+
+O objetivo é integrar deteção, comandos manuais e seguimento visual pan/tilt,
+acrescentando controlo de alcance calibrável e limites aos movimentos. O repositório
+também contém notebooks semanais da cadeira; este relatório foca a aplicação
+e os seus utilitários, não esses materiais didáticos.
+
+\section{Hardware}
+
+Foram usados \textbf{4 × Dynamixel XL430} \cite{robotis_xl430}.
+
+\section{Arquitetura e módulos}
+
+A aplicação separa a interface, a visão e a entrada/saída do barramento. O
+\texttt{CameraWorker} obtém frames e emite medidas faciais; o
+\texttt{MotorWorker} gere a ligação, consulta os estados e envia comandos. Os
+workers correm fora do ciclo de eventos da janela e comunicam com ela por
+sinais Qt \cite{pyside6}.
+
+\begin{figure}[ht]
+  \centering
+  \begin{tikzpicture}[node distance=0.8cm and 0.85cm]
+    \node[bloco] (camara) {Imagem da câmara};
+    \node[bloco,right=of camara] (visao) {OpenCV + MediaPipe\\pontos faciais};
+    \node[bloco,right=of visao] (erro) {Medidas visuais\\X/Y e separação};
+    \node[bloco,below=0.85cm of erro] (controlo) {Controlo X/Y\\e alcance Z opcional};
+    \node[bloco,left=of controlo] (barramento) {Dynamixel SDK\\Protocol 2.0};
+    \node[bloco,left=of barramento] (motores) {4 motores\\Dynamixel XL430};
+    \draw[seta] (camara) -- (visao);
+    \draw[seta] (visao) -- (erro);
+    \draw[seta] (erro) -- (controlo);
+    \draw[<->,thick] (controlo) -- (barramento);
+    \draw[<->,thick] (barramento) -- (motores);
+  \end{tikzpicture}
+  \caption{Fluxo de perceção, controlo e troca de comandos/estado.}
+  \label{fig:arquitetura}
+\end{figure}
+
+\begin{figure}[ht]
+  \centering
+  \begin{tikzpicture}[scale=0.82, every node/.style={transform shape}]
+    \coordinate (S) at (0,0);
+    \coordinate (E) at (3.1,1.45);
+    \coordinate (T) at (5.8,0.65);
+    \draw[thick] (-0.45,-0.35) -- (0.45,-0.35);
+    \draw[thick] (0,-0.35) -- (S);
+    \draw[very thick] (S) -- (E) node[midway,above] {$L_1=13$ cm};
+    \draw[very thick] (E) -- (T) node[midway,above] {$L_2=11$ cm};
+    \fill (S) circle (2.2pt);
+    \fill (E) circle (2.2pt);
+    \fill (T) circle (2.2pt);
+    \node[below left,align=center] at (S) {Ombro\\ID 3};
+    \node[above right,align=center] at (E) {Cotovelo\\ID 2};
+    \node[right,align=left] at (T) {extremidade\\do braço};
+    \node[draw,rounded corners,align=center] (orientacao) at (-2.0,1.35)
+      {Orientação X/Y\\Pan: ID 4\\Tilt: ID 1};
+    \draw[dashed,->] (orientacao.east) -- (S);
+    \draw[->] (-0.1,-1.0) -- (1.5,-1.0) node[right] {$+Z$ (alcance)};
+  \end{tikzpicture}
+  \caption{Papéis funcionais dos quatro motores. Os IDs 3 (ombro) e 2
+  (cotovelo) são os valores Z predefinidos; o mapeamento Z pode ser alterado
+  na interface. Esquema conceptual, não à escala nem construtivo.}
+  \label{fig:motores}
+\end{figure}
+
+\begin{center}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.2cm}
+                >{\raggedright\arraybackslash}p{10.6cm}}
+\toprule
+\textbf{Ficheiro} & \textbf{Responsabilidade} \\
+\midrule
+\texttt{face\_centering.py} & Janela, workers, jog manual, seguimento pan/tilt e controlo de alcance. \\
+\path{robot_kinematics.py} & Cinemática direta, Jacobiano e passos diferenciais do modelo de dois elos. \\
+\texttt{dxl\_bus.py} & Acesso ao Dynamixel SDK, conversão de unidades, leitura de estado e comandos Sync Read/Write. \\
+\texttt{app\_config.py} & Validação, valores predefinidos e gravação atómica da configuração JSON. \\
+\path{camera_preview.py} & Teste independente da câmara, sem inicializar visão facial ou motores. \\
+\path{dxl_utils.py} & Apoio aos notebooks; não é importado pela aplicação gráfica. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Metodologia}
+
+\subsection{Convenções de coordenadas e atuação}
+
+Neste relatório, X/Y designam as coordenadas do erro visual no plano da
+imagem, não dois eixos de translação do braço. O controlador usa esses erros
+para comandar rotações: pan (motor ID 4, sentido \(-1\)) e tilt (ID 1,
+sentido \(+1\)).
+
+Z designa o alcance desejado no espaço de tarefa: \(+Z\) aponta na direção de
+aproximação da pessoa. Não existe um motor linear Z. O modelo converte uma
+variação de alcance \(\Delta r\) em rotações do ombro e do cotovelo
+(predefinições: IDs 3 e 2; configuráveis na interface). Assim, os quatro
+Dynamixel são atuadores rotativos em modo POSITION e recebem alvos angulares;
+“Z” nomeia o movimento cartesiano pretendido, não um tipo diferente de motor.
+
+\subsection{Aquisição facial e seguimento pan/tilt}
+
+A aplicação abre a câmara com OpenCV, converte cada frame de BGR para RGB e
+executa o MediaPipe Face Landmarker, que fornece os landmarks 33 e 263 para
+os olhos \cite{opencv_videocapture,mediapipe_face_landmarker}. O modelo
+\texttt{face\_landmarker.task} é descarregado automaticamente se não estiver
+presente. A partir do ponto médio dos olhos \((u_m,v_m)\), a aplicação calcula
+erros normalizados em relação ao alvo \((x_t,y_t)\):
+\[
+ e_x=\frac{u_m}{W}-x_t,\qquad e_y=\frac{v_m}{H}-y_t,
+\]
+onde \(W,H\) são as dimensões da imagem. Os alvos predefinidos são
+\((0{,}50,0{,}42)\). Um controlador proporcional aplica banda morta e limita o
+passo angular. O excerto abaixo mostra o cálculo dos erros e de um incremento
+genérico para um dos eixos:
+\[
+ \Delta q=\operatorname{clip}\!\left(sK_p[e-\operatorname{sgn}(e)d],
+ -\Delta q_{\max},\Delta q_{\max}\right),\quad |e|>d,
+\]
+e não atualiza o alvo dentro da banda morta \(d\). O mapeamento é fixo: X
+(pan) usa o motor ID 4 e sentido \(-1\); Y (tilt), ID 1 e sentido \(+1\).
+Os objetivos respeitam os limites single-turn calculados a partir dos encoders.
+
+\begin{lstlisting}[caption={Cálculo do erro visual e do passo angular X/Y.}]
+error_x = eye_mid[0] / w - target_x
+error_y = eye_mid[1] / h - target_y
+
+if abs(axis_error) > deadband:
+    error_eff = axis_error - math.copysign(deadband, axis_error)
+    delta_deg = max(
+        -max_step,
+        min(max_step, direction * kp * error_eff),
+    )
+\end{lstlisting}
+
+\subsection{Controlo de alcance: coordenada Z do modelo}
+
+O modo Z mede a distância entre os dois landmarks dividida pela largura da
+imagem, \(d=\sqrt{(u_r-u_l)^2+(v_r-v_l)^2}/W\). O utilizador guarda uma
+referência \(d^\star\); o erro \(e_Z=d^\star-d\) produz um pequeno pedido
+proporcional de alcance, limitado por banda morta, passo máximo e intervalo
+mínimo entre atualizações. Uma separação atual menor que a referência é
+interpretada como maior afastamento. A medida depende da pose da cabeça e não
+representa uma distância em metros.
+
+\begin{lstlisting}[caption={Erro de separação dos olhos convertido em passo de alcance.}]
+eye_spacing = math.hypot(
+    right_eye[0] - left_eye[0], right_eye[1] - left_eye[1]
+) / w
+spacing_error = target_spacing - eye_spacing
+
+if abs(spacing_error) > z_deadband:
+    error_eff = spacing_error - math.copysign(z_deadband, spacing_error)
+    delta_z_m = max(
+        -max_step_m,
+        min(max_step_m, z_reach_kp_m * error_eff),
+    )
+\end{lstlisting}
+
+O modelo Z é planar, com elos de comprimentos \(L_1=0{,}13\,\mathrm{m}\) e
+\(L_2=0{,}11\,\mathrm{m}\). Para os ângulos articulares \(\theta_1,\theta_2\),
+\[
+ r=L_1\cos\theta_1+L_2\cos(\theta_1+\theta_2),\qquad
+ h=L_1\sin\theta_1+L_2\sin(\theta_1+\theta_2).
+\]
+O Jacobiano \(J=\partial(r,h)/\partial(\theta_1,\theta_2)\) transforma um
+pequeno deslocamento cartesiano em incrementos articulares. A aplicação
+resolve \(J\Delta\theta=(\Delta r,\Delta h)\), compensando o erro de altura.
+Como \(\det(J)=L_1L_2\sin\theta_2\), passos são recusados quando
+\( |\sin\theta_2|<10^{-3} \), perto da singularidade \cite{siciliano2009,robmed_grupo37}.
+
+Na configuração predefinida, o encoder do ID 3 fornece o ombro e o do ID 2
+fornece o cotovelo. A calibração guarda os offsets e os sentidos convertem as
+leituras dos motores para os ângulos geométricos do modelo:
+\begin{lstlisting}[caption={Conversão das leituras dos motores 3 e 2 em ângulos do modelo.}]
+shoulder_id, elbow_id = self._z_joint_ids()  # predefinidos: 3 e 2
+shoulder_dir, elbow_dir = self._z_joint_directions()
+theta1_offset = self.config.get("z_theta1_offset_rad")
+theta2_offset = self.config.get("z_theta2_offset_rad")
+theta1 = kin.wrap_angle(shoulder_dir * self.encoder_positions[shoulder_id] - theta1_offset)
+theta2 = kin.wrap_angle(elbow_dir * self.encoder_positions[elbow_id] - theta2_offset)
+dtheta1, dtheta2 = kin.differential_step(theta1, theta2, delta_z_m, height_error)
+\end{lstlisting}
+O resultado está em radianos. O controlador converte os incrementos para
+graus relativos ao zero de ligação, limita-os e envia os dois objetivos em
+conjunto. Os IDs e sentidos das juntas Z são selecionáveis na interface.
+
+Antes de enviar o par de objetivos, o controlador escala o passo para respeitar
+limites articulares, o limite de diferença alvo/encoder e a gama single-turn.
+Os dois objetivos são transmitidos por Sync Write. A calibração guarda os
+offsets numa pose estendida e alinhada com +Z; não move os motores. Como essa
+pose corresponde à extensão máxima do modelo, recomenda-se operar a partir de
+uma pose ligeiramente dobrada.
+
+\section{Comunicação, configuração e utilização}
+
+\texttt{dxl\_bus.py} usa o Dynamixel SDK e o Protocol 2.0
+\cite{robotis_sdk,robotis_protocol2}. A aplicação converte posições entre
+radianos e ticks, configura o modo de posição e ganhos P/D, lê encoders e
+estado dos motores e aplica os alvos. Ao ligar, inicializa cada objetivo na
+posição presente para evitar um salto; um watchdog de barramento é configurado
+e os estados de posição, torque, PWM e esforço são usados para diagnóstico.
+A transmissão de um objetivo, por si só, não confirma que o motor se moveu.
+
+\subsection{Modo de posição e comandos}
+
+Os quatro motores detetados são configurados em modo de posição
+(\texttt{MODE["POSITION"]}). A mudança de modo desliga temporariamente o
+torque e repõe ganhos/perfis; por isso, o código seleciona primeiro o modo,
+configura Kp/Kd a seguir, desativa o perfil e só então escreve a posição
+inicial e volta a ativar o torque. Em modo de posição, o registo Goal PWM é
+usado como limite de saída do controlador, não como seleção do modo PWM
+\cite{robotis_xl430}.
+
+\begin{lstlisting}[caption={Sequência essencial de configuração no modo POSITION.}]
+bus.set_mode(dxl_id, MODE["POSITION"])
+bus.set_position_gains(dxl_id, kp=kp, kd=kd)
+bus.no_profile(dxl_id)
+
+q = bus.read_position(dxl_id)
+bus.command_position(dxl_id, q)  # manter a pose atual ao ligar
+bus.torque(dxl_id, True)
+\end{lstlisting}
+
+Um comando individual é uma posição-alvo absoluta em radianos. Para o par Z,
+os alvos validados são escritos juntos por Sync Write:
+\begin{lstlisting}[caption={Comandos de posição individual e sincronizado.}]
+target_rad = zero[dxl_id] + math.radians(relative_deg)
+bus.command_position(dxl_id, target_rad)
+
+goals = {
+    shoulder_id: zero[shoulder_id] + math.radians(shoulder_deg),
+    elbow_id: zero[elbow_id] + math.radians(elbow_deg),
+}
+bus.sync_position(goals)
+\end{lstlisting}
+
+Os parâmetros são validados e guardados em JSON na pasta de dados do
+utilizador; em Linux, por omissão, em
+\path{~/.local/share/robotgui/config.json}. O instalador Linux usa Python 3.11
+e instala PySide6, MediaPipe 0.10.21, OpenCV contrib 4.11.0.86, NumPy 1.26.4
+e Dynamixel SDK. A câmara e os motores são iniciados explicitamente pela
+interface.
+
+A utilização deve ser incremental: confirmar imagem e deteção, verificar a
+ligação e os encoders, testar os eixos manualmente com passos pequenos e só
+então ativar o seguimento. Para Z, é ainda necessário configurar os sentidos,
+calibrar e confirmar a direção do movimento. O software limita os comandos,
+apresenta avisos e desliga o torque ao fechar; estas medidas não substituem
+supervisão, limites físicos ou uma paragem de emergência. Com torque desligado,
+o braço pode ceder sob gravidade. O sistema é um protótipo académico, não
+validado para uso clínico.
+
+\section{Conclusão}
+
+A avaliação experimental deverá recolher dados reprodutíveis para medir erro e
+latência e testar o efeito da iluminação e da pose da cabeça. Como não há
+registos desses ensaios no repositório, o relatório não atribui resultados
+quantitativos ao protótipo.
+
+\renewcommand{\refname}{Bibliografia}
+\bibliographystyle{plain}
+\bibliography{referencias}
+
+\end{document}
