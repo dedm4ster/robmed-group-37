@@ -7,6 +7,10 @@ import math
 L1 = 0.13  # shoulder / ID3, longer link [m]
 L2 = 0.11  # elbow / ID2, shorter link [m]
 
+# |sin(theta2)| below this means the arm is too close to full extension/fold
+# and the Jacobian inverse would explode.
+SINGULAR_SIN_EPS = 1e-3
+
 
 def forward(theta1: float, theta2: float) -> tuple[float, float]:
     """Return (reach along +Z, height) for shoulder/elbow angles in radians.
@@ -20,39 +24,54 @@ def forward(theta1: float, theta2: float) -> tuple[float, float]:
     return reach, height
 
 
+def jacobian(
+    theta1: float, theta2: float
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return J = d(reach, height) / d(theta1, theta2)."""
+    s1 = math.sin(theta1)
+    c1 = math.cos(theta1)
+    s12 = math.sin(theta1 + theta2)
+    c12 = math.cos(theta1 + theta2)
+    return (
+        (-L1 * s1 - L2 * s12, -L2 * s12),
+        (L1 * c1 + L2 * c12, L2 * c12),
+    )
+
+
+def determinant(theta1: float, theta2: float) -> float:
+    """Return det(J) = L1 * L2 * sin(theta2)."""
+    return L1 * L2 * math.sin(theta2)
+
+
+def differential_step(
+    theta1: float,
+    theta2: float,
+    d_reach: float,
+    d_height: float = 0.0,
+) -> tuple[float, float] | None:
+    """Solve J(theta) * dtheta = [d_reach, d_height] for a small task step.
+
+    Returns ``None`` when the elbow is too close to full extension or fold
+    (``|sin(theta2)| < SINGULAR_SIN_EPS``) and the inverse is ill-conditioned.
+    """
+    sin_theta2 = math.sin(theta2)
+    if abs(sin_theta2) < SINGULAR_SIN_EPS:
+        return None
+    (a, b), (c, d) = jacobian(theta1, theta2)
+    det = L1 * L2 * sin_theta2  # analytic det(J); avoids cancellation
+    dtheta1 = (d * d_reach - b * d_height) / det
+    dtheta2 = (-c * d_reach + a * d_height) / det
+    return dtheta1, dtheta2
+
+
+def authority_mm_per_deg(theta1: float, theta2: float) -> float:
+    """Reach change along +Z (mm) per degree of elbow at constant height."""
+    denom = L1 * math.cos(theta1) + L2 * math.cos(theta1 + theta2)
+    if abs(denom) < 1e-9:
+        return 0.0
+    return abs(L1 * L2 * math.sin(theta2) / denom) * (math.pi / 180.0) * 1000.0
+
+
 def wrap_angle(angle: float) -> float:
     """Return an equivalent angle in [-pi, pi)."""
     return (angle + math.pi) % (2 * math.pi) - math.pi
-
-
-def inverse_at_height(
-    reach: float,
-    height: float,
-    current: tuple[float, float],
-) -> tuple[float, float] | None:
-    """Solve IK at a requested (reach, height), choosing the nearest branch.
-
-    Returns ``None`` when the point is outside the two-link workspace. The
-    solution is shifted by full turns when useful so its angles remain near
-    ``current``.
-    """
-    radius_sq = reach * reach + height * height
-    cos_theta2 = (radius_sq - L1 * L1 - L2 * L2) / (2 * L1 * L2)
-    if cos_theta2 < -1.0 - 1e-10 or cos_theta2 > 1.0 + 1e-10:
-        return None
-    cos_theta2 = max(-1.0, min(1.0, cos_theta2))
-
-    candidates = []
-    for theta2 in (math.acos(cos_theta2), -math.acos(cos_theta2)):
-        theta1 = math.atan2(height, reach) - math.atan2(
-            L2 * math.sin(theta2),
-            L1 + L2 * math.cos(theta2),
-        )
-        theta1 += 2 * math.pi * round((current[0] - theta1) / (2 * math.pi))
-        theta2 += 2 * math.pi * round((current[1] - theta2) / (2 * math.pi))
-        candidates.append((theta1, theta2))
-
-    return min(
-        candidates,
-        key=lambda q: sum(wrap_angle(q[i] - current[i]) ** 2 for i in range(2)),
-    )

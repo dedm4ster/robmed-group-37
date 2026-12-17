@@ -50,6 +50,12 @@ MODEL_URL = (
 
 MOTOR_IDS = (1, 2, 3, 4)
 
+# Mapeamento fixo dos eixos de apontamento (já validado na montagem).
+X_MOTOR_ID = 4
+X_DIR = -1
+Y_MOTOR_ID = 1
+Y_DIR = 1
+
 # Landmarks do notebook V3.1
 LEFT_EYE_IDX = 33
 RIGHT_EYE_IDX = 263
@@ -248,15 +254,11 @@ class MotorWorker(QObject):
             }
             for dxl_id in self.ids:
                 bus.set_mode(dxl_id, MODE["POSITION"])
-                position_kp = (
-                    self.config.get("z_pos_kp")
-                    if dxl_id in z_motor_ids
-                    else self.config.get("pos_kp")
-                )
+                is_z = dxl_id in z_motor_ids
                 bus.set_position_gains(
                     dxl_id,
-                    kp=position_kp,
-                    kd=self.config.get("pos_kd"),
+                    kp=self.config.get("z_pos_kp" if is_z else "xy_pos_kp"),
+                    kd=self.config.get("z_pos_kd" if is_z else "xy_pos_kd"),
                 )
                 bus.no_profile(dxl_id)
                 # Dar ao controlador de posição autoridade de saída para vencer
@@ -278,8 +280,10 @@ class MotorWorker(QObject):
             self.connection_changed.emit(True)
             self.status.emit(
                 f"Ligado a {port} @ {baud} baud; motores: {', '.join(map(str, ids))}; "
-                f"Kp XY={self.config.get('pos_kp')}, "
-                f"Kp Z={self.config.get('z_pos_kp')}."
+                f"Kp/Kd XY={self.config.get('xy_pos_kp')}/"
+                f"{self.config.get('xy_pos_kd')}, "
+                f"Z={self.config.get('z_pos_kp')}/"
+                f"{self.config.get('z_pos_kd')}."
             )
         except Exception as exc:
             if self.bus is not None:
@@ -332,9 +336,7 @@ class MotorWorker(QObject):
         if dxl_id not in self.ids:
             self.error.emit(f"Motor ID {dxl_id} não detetado.")
             return
-        soft_limit = self.config.get("soft_limit_deg")
-        rel = max(-soft_limit, min(soft_limit, relative_deg))
-        target = self.zero[dxl_id] + math.radians(rel)
+        target = self.zero[dxl_id] + math.radians(relative_deg)
         # Proteger o intervalo de posição de uma volta (modo single-turn).
         eps = 2 * math.pi / 4096
         target = max(-math.pi + eps, min(math.pi - eps, target))
@@ -481,6 +483,33 @@ class MotorWorker(QObject):
         )
 
     @Slot()
+    def apply_gains(self) -> None:
+        """Rewrite the position P/D gains without changing mode or torque."""
+        if self.bus is None:
+            self.error.emit("Liga os motores primeiro.")
+            return
+        z_motor_ids = {
+            self.config.get("z_motor_a_id"),
+            self.config.get("z_motor_b_id"),
+        }
+        try:
+            for dxl_id in self.ids:
+                is_z = dxl_id in z_motor_ids
+                self.bus.set_position_gains(
+                    dxl_id,
+                    kp=self.config.get("z_pos_kp" if is_z else "xy_pos_kp"),
+                    kd=self.config.get("z_pos_kd" if is_z else "xy_pos_kd"),
+                )
+        except Exception as exc:
+            self.error.emit(f"Falha ao aplicar os ganhos: {exc}")
+            return
+        self.status.emit(
+            f"Ganhos aplicados: Kp/Kd X/Y={self.config.get('xy_pos_kp')}/"
+            f"{self.config.get('xy_pos_kd')}, "
+            f"Z={self.config.get('z_pos_kp')}/{self.config.get('z_pos_kd')}."
+        )
+
+    @Slot()
     def disconnect_bus(self) -> None:
         self._close()
         self.status.emit("Barramento desligado; torque off.")
@@ -508,6 +537,7 @@ class MainWindow(QMainWindow):
     move_pair_requested = Signal(int, float, int, float)
     connect_requested = Signal(str, int)
     disconnect_requested = Signal()
+    apply_gains_requested = Signal()
 
     def __init__(self, config: Config):
         super().__init__()
@@ -530,6 +560,8 @@ class MainWindow(QMainWindow):
         self.latest_eye_spacing_ratio = None
         self.last_z_command_at = 0.0
         self.last_z_command_info = "Ainda não foi enviado nenhum objetivo Z."
+        self.z_height_ref = None     # altura (m) mantida durante comandos Z
+        self._suspend_config_save = False
 
         self.motor_thread = QThread(self)
         self.motor_worker = MotorWorker(self.config)
@@ -538,6 +570,7 @@ class MainWindow(QMainWindow):
         self.disconnect_requested.connect(self.motor_worker.disconnect_bus)
         self.move_requested.connect(self.motor_worker.move_motor)
         self.move_pair_requested.connect(self.motor_worker.move_pair)
+        self.apply_gains_requested.connect(self.motor_worker.apply_gains)
         self.motor_worker.connection_changed.connect(self._on_connection)
         self.motor_worker.status.connect(self._set_status)
         self.motor_worker.error.connect(self._show_error)
@@ -616,21 +649,21 @@ class MainWindow(QMainWindow):
         self.face_label.setWordWrap(True)
         right_layout.addWidget(self.face_label)
 
-        assign_box = QGroupBox("Atribuição X/Y (seleção em runtime)")
+        assign_box = QGroupBox("Eixos X/Y (mapeamento fixo)")
         assign_layout = QVBoxLayout(assign_box)
         assign_help = QLabel(
-            "Usa os botões -/+ de cada motor para identificar qual move o rosto "
-            "na horizontal (X) e qual na vertical (Y). Atribui o ID e o sentido. "
-            "Se o seguimento correr ao contrário, inverte o sentido."
+            "O pan (X) e o tilt (Y) usam motores e sentidos fixos. Usa os botões "
+            "-/+ do controlo manual para confirmar que cada eixo move o rosto no "
+            "sentido esperado."
         )
         assign_help.setWordWrap(True)
         assign_layout.addWidget(assign_help)
-        self.x_motor_combo = self._make_motor_combo()
-        self.x_dir_combo = self._make_dir_combo()
-        self.y_motor_combo = self._make_motor_combo()
-        self.y_dir_combo = self._make_dir_combo()
-        assign_layout.addLayout(self._axis_row("X (pan):", self.x_motor_combo, self.x_dir_combo))
-        assign_layout.addLayout(self._axis_row("Y (tilt):", self.y_motor_combo, self.y_dir_combo))
+        assign_layout.addWidget(
+            QLabel(f"X (pan): motor ID {X_MOTOR_ID}, sentido {X_DIR:+d}")
+        )
+        assign_layout.addWidget(
+            QLabel(f"Y (tilt): motor ID {Y_MOTOR_ID}, sentido {Y_DIR:+d}")
+        )
 
         step_row = QHBoxLayout()
         step_row.addWidget(QLabel("Passo máx./tick XY:"))
@@ -659,6 +692,56 @@ class MainWindow(QMainWindow):
         self.follow_btn.clicked.connect(self._toggle_follow)
         assign_layout.addWidget(self.follow_btn)
         right_layout.addWidget(assign_box)
+
+        gains_box = QGroupBox("Ganhos de posição do servo (Dynamixel)")
+        gains_layout = QVBoxLayout(gains_box)
+        gains_help = QLabel(
+            "Kp/Kd do loop de posição dentro de cada motor (valores raw). "
+            "São aplicados ao ligar; o botão reenvia-os sem mudar de modo nem "
+            "desligar o torque. O Kd amortece o overshoot do movimento, mas "
+            "pode agravar o atrito em deslocamentos muito lentos."
+        )
+        gains_help.setWordWrap(True)
+        gains_layout.addWidget(gains_help)
+
+        xy_gains_row = QHBoxLayout()
+        xy_gains_row.addWidget(QLabel("Kp X/Y:"))
+        self.xy_pos_kp_spin = QSpinBox()
+        self.xy_pos_kp_spin.setRange(0, 2000)
+        self.xy_pos_kp_spin.setSingleStep(40)
+        xy_gains_row.addWidget(self.xy_pos_kp_spin)
+        xy_gains_row.addWidget(QLabel("Kd X/Y:"))
+        self.xy_pos_kd_spin = QSpinBox()
+        self.xy_pos_kd_spin.setRange(0, 10000)
+        self.xy_pos_kd_spin.setSingleStep(100)
+        xy_gains_row.addWidget(self.xy_pos_kd_spin)
+        xy_gains_row.addStretch(1)
+        gains_layout.addLayout(xy_gains_row)
+
+        z_gains_row = QHBoxLayout()
+        z_gains_row.addWidget(QLabel("Kp Z:"))
+        self.z_pos_kp_spin = QSpinBox()
+        self.z_pos_kp_spin.setRange(0, 2000)
+        self.z_pos_kp_spin.setSingleStep(40)
+        z_gains_row.addWidget(self.z_pos_kp_spin)
+        z_gains_row.addWidget(QLabel("Kd Z:"))
+        self.z_pos_kd_spin = QSpinBox()
+        self.z_pos_kd_spin.setRange(0, 10000)
+        self.z_pos_kd_spin.setSingleStep(100)
+        z_gains_row.addWidget(self.z_pos_kd_spin)
+        z_gains_row.addStretch(1)
+        gains_layout.addLayout(z_gains_row)
+
+        self.apply_gains_btn = QPushButton("Aplicar ganhos aos motores")
+        self.apply_gains_btn.setEnabled(False)
+        self.apply_gains_btn.setToolTip(
+            "Escreve POS_P/POS_D nos motores ligados sem alterar o modo nem o torque."
+        )
+        self.apply_gains_btn.clicked.connect(
+            lambda _checked=False: self.apply_gains_requested.emit()
+        )
+        gains_layout.addWidget(self.apply_gains_btn)
+        right_layout.addWidget(gains_box)
 
         distance_box = QGroupBox("Alcance / eixo Z (cinemática de 2 elos)")
         distance_layout = QVBoxLayout(distance_box)
@@ -728,18 +811,6 @@ class MainWindow(QMainWindow):
         z_joint_step_row.addWidget(self.z_joint_step_spin)
         z_joint_step_row.addStretch(1)
         distance_layout.addLayout(z_joint_step_row)
-
-        z_position_kp_row = QHBoxLayout()
-        z_position_kp_row.addWidget(QLabel("Kp posição dos motores Z:"))
-        self.z_pos_kp_spin = QSpinBox()
-        self.z_pos_kp_spin.setRange(0, 2000)
-        self.z_pos_kp_spin.setSingleStep(40)
-        self.z_pos_kp_spin.setToolTip(
-            "Aplica-se aos IDs Z ao ligar os motores; requer desligar e voltar a ligar."
-        )
-        z_position_kp_row.addWidget(self.z_pos_kp_spin)
-        z_position_kp_row.addStretch(1)
-        distance_layout.addLayout(z_position_kp_row)
 
         z_kp_row = QHBoxLayout()
         z_kp_row.addWidget(QLabel("Ganho P alcance:"))
@@ -835,7 +906,16 @@ class MainWindow(QMainWindow):
         root.addLayout(content, 1)
 
         self.status_label = QLabel("Pronto")
-        root.addWidget(self.status_label)
+        bottom_row = QHBoxLayout()
+        bottom_row.addWidget(self.status_label, 1)
+        self.reset_btn = QPushButton("Repor predefinições")
+        self.reset_btn.setToolTip(
+            "Restaura os valores de fábrica da configuração. No diálogo de "
+            "confirmação podes manter a calibração Z."
+        )
+        self.reset_btn.clicked.connect(self._reset_config)
+        bottom_row.addWidget(self.reset_btn)
+        root.addLayout(bottom_row)
         self.setCentralWidget(central)
 
     @staticmethod
@@ -843,13 +923,6 @@ class MainWindow(QMainWindow):
         combo = QComboBox()
         for dxl_id in MOTOR_IDS:
             combo.addItem(f"Motor ID {dxl_id}", dxl_id)
-        return combo
-
-    @staticmethod
-    def _make_dir_combo() -> QComboBox:
-        combo = QComboBox()
-        combo.addItem("sentido +1", 1)
-        combo.addItem("sentido -1", -1)
         return combo
 
     @staticmethod
@@ -863,14 +936,6 @@ class MainWindow(QMainWindow):
             "(do eixo +Z para cima no ombro)."
         )
         return combo
-
-    @staticmethod
-    def _axis_row(text: str, motor_combo: QComboBox, dir_combo: QComboBox) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.addWidget(QLabel(text))
-        row.addWidget(motor_combo)
-        row.addWidget(dir_combo)
-        return row
 
     # ------------------------------------------------------ configuração
     @staticmethod
@@ -886,10 +951,6 @@ class MainWindow(QMainWindow):
             self.port_combo.setCurrentText(port)
         self._set_combo_by_data(self.baud_combo, self.config.get("baud"))
         self.camera_spin.setValue(self.config.get("camera_index"))
-        self._set_combo_by_data(self.x_motor_combo, self.config.get("x_motor_id"))
-        self._set_combo_by_data(self.x_dir_combo, self.config.get("x_dir"))
-        self._set_combo_by_data(self.y_motor_combo, self.config.get("y_motor_id"))
-        self._set_combo_by_data(self.y_dir_combo, self.config.get("y_dir"))
         self.follow_step_spin.setValue(self.config.get("follow_step_deg"))
         self.follow_kp_spin.setValue(self.config.get("follow_kp_deg"))
         self.eye_spacing_target_spin.setValue(
@@ -901,7 +962,10 @@ class MainWindow(QMainWindow):
         self._set_combo_by_data(self.z_motor_b_dir_combo, self.config.get("z_shoulder_dir"))
         self.z_reach_step_spin.setValue(self.config.get("z_reach_max_step_m") * 1000.0)
         self.z_joint_step_spin.setValue(self.config.get("z_joint_max_step_deg"))
+        self.xy_pos_kp_spin.setValue(self.config.get("xy_pos_kp"))
+        self.xy_pos_kd_spin.setValue(self.config.get("xy_pos_kd"))
         self.z_pos_kp_spin.setValue(self.config.get("z_pos_kp"))
+        self.z_pos_kd_spin.setValue(self.config.get("z_pos_kd"))
         self.z_reach_kp_spin.setValue(self.config.get("z_reach_kp_m") * 1000.0)
         self.z_limit_spin.setValue(self.config.get("z_soft_limit_deg"))
         self.z_follow_check.setChecked(self.config.get("z_enabled"))
@@ -912,13 +976,11 @@ class MainWindow(QMainWindow):
         self.port_combo.lineEdit().editingFinished.connect(self._save_port)
         self.baud_combo.currentIndexChanged.connect(self._save_baud)
         self.camera_spin.valueChanged.connect(self._save_camera_index)
-        self.x_motor_combo.currentIndexChanged.connect(self._save_axis)
-        self.x_dir_combo.currentIndexChanged.connect(self._save_axis)
-        self.y_motor_combo.currentIndexChanged.connect(self._save_axis)
-        self.y_dir_combo.currentIndexChanged.connect(self._save_axis)
         self.follow_step_spin.valueChanged.connect(self._save_follow_step)
         self.follow_kp_spin.valueChanged.connect(self._save_follow_kp)
         self.eye_spacing_target_spin.valueChanged.connect(self._save_eye_spacing_target)
+        self.xy_pos_kp_spin.valueChanged.connect(self._save_xy_gains)
+        self.xy_pos_kd_spin.valueChanged.connect(self._save_xy_gains)
         self.z_motor_a_combo.currentIndexChanged.connect(self._save_z_config)
         self.z_motor_a_dir_combo.currentIndexChanged.connect(self._save_z_config)
         self.z_motor_b_combo.currentIndexChanged.connect(self._save_z_config)
@@ -926,39 +988,140 @@ class MainWindow(QMainWindow):
         self.z_reach_step_spin.valueChanged.connect(self._save_z_config)
         self.z_joint_step_spin.valueChanged.connect(self._save_z_config)
         self.z_pos_kp_spin.valueChanged.connect(self._save_z_config)
+        self.z_pos_kd_spin.valueChanged.connect(self._save_z_config)
         self.z_reach_kp_spin.valueChanged.connect(self._save_z_config)
         self.z_limit_spin.valueChanged.connect(self._save_z_config)
         self.z_follow_check.toggled.connect(self._save_z_config)
 
     def _save_port(self) -> None:
+        if self._suspend_config_save:
+            return
         text = self.port_combo.currentText().strip()
         if text:
             self.config.set("port", text)
 
     def _save_baud(self) -> None:
+        if self._suspend_config_save:
+            return
         data = self.baud_combo.currentData()
         if data is not None:
             self.config.set("baud", int(data))
 
     def _save_camera_index(self, value: int) -> None:
+        if self._suspend_config_save:
+            return
         self.config.set("camera_index", int(value))
 
-    def _save_axis(self) -> None:
-        if self.x_motor_combo.currentData() is not None:
-            self.config.set("x_motor_id", int(self.x_motor_combo.currentData()))
-            self.config.set("x_dir", int(self.x_dir_combo.currentData()))
-            self.config.set("y_motor_id", int(self.y_motor_combo.currentData()))
-            self.config.set("y_dir", int(self.y_dir_combo.currentData()))
-
     def _save_follow_step(self, value: float) -> None:
+        if self._suspend_config_save:
+            return
         self.config.set("follow_step_deg", float(value))
 
     def _save_follow_kp(self, value: float) -> None:
+        if self._suspend_config_save:
+            return
         self.config.set("follow_kp_deg", float(value))
 
+    def _save_xy_gains(self, *_args) -> None:
+        if self._suspend_config_save:
+            return
+        self.config.set("xy_pos_kp", int(self.xy_pos_kp_spin.value()))
+        self.config.set("xy_pos_kd", int(self.xy_pos_kd_spin.value()))
+
     def _save_eye_spacing_target(self, value: float) -> None:
+        if self._suspend_config_save:
+            return
         self.config.set("eye_spacing_target_ratio", float(value) / 100.0)
         self._update_eye_spacing_label()
+
+    def _reset_keys(self, keep_z: bool) -> tuple[str, ...]:
+        """Chaves a repor; ao manter Z, preserva a calibração e o seu mapeamento."""
+        keys = self.config.keys()
+        if keep_z:
+            # Os offsets só fazem sentido com o mapeamento em que foram medidos.
+            calibration_keys = {
+                "z_motor_a_id",
+                "z_elbow_dir",
+                "z_motor_b_id",
+                "z_shoulder_dir",
+                "z_kin_calibrated",
+                "z_theta1_offset_rad",
+                "z_theta2_offset_rad",
+            }
+            keys = tuple(key for key in keys if key not in calibration_keys)
+        return keys
+
+    @Slot()
+    def _reset_config(self) -> None:
+        """Repõe as definições por omissão, com confirmação do utilizador."""
+        if self.follow_active:
+            self._show_error("Para a centragem antes de repor as predefinições.")
+            return
+
+        keep_z_check = QCheckBox("Manter a calibração e o mapeamento Z")
+        keep_z_check.setToolTip(
+            "Marcado: preserva o zero cinemático e os IDs/sentidos das juntas Z "
+            "de que ele depende. Desmarcado: o Z volta a ficar por calibrar, "
+            "como numa instalação nova."
+        )
+        connected_note = (
+            "\n\nOs motores estão ligados: porto, baud, mapeamento e ganhos só "
+            "produzem efeito na próxima ligação. Nenhum movimento é enviado agora."
+            if self.motor_connected
+            else ""
+        )
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Repor predefinições")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setText(
+            "Restaurar os valores de fábrica da configuração?\n\n"
+            "São repostos: porto, baud, câmara, IDs e sentidos das juntas Z "
+            "(salvo se manteres a calibração), ganhos, passos, banda morta, "
+            "limites, alvo dos olhos, watchdog e limite PWM."
+            + connected_note
+        )
+        dialog.setCheckBox(keep_z_check)
+        dialog.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        if dialog.exec() != QMessageBox.StandardButton.Yes:
+            self._set_status("Reposição cancelada; configuração mantida.")
+            return
+
+        keys = self._reset_keys(keep_z_check.isChecked())
+
+        # O índice da câmara só é lido ao arrancar a thread; parar evita que a
+        # interface fique a mostrar uma câmara diferente da configurada.
+        camera_was_running = (
+            self.camera_worker is not None and self.camera_worker.isRunning()
+        )
+        if camera_was_running:
+            self._toggle_camera()
+
+        self._suspend_config_save = True
+        try:
+            self.config.reset(keys)
+            self._apply_config()
+        finally:
+            self._suspend_config_save = False
+
+        self.manual_targets.clear()
+        self.follow_targets.clear()
+        self.last_z_command_at = 0.0
+        self.last_z_command_info = "Ainda não foi enviado nenhum objetivo Z."
+        self.z_height_ref = None
+        self._update_z_kinematics_label()
+        self._update_eye_spacing_label()
+        self._update_z_control_label()
+        self._refresh_buttons()
+
+        suffix = ""
+        if camera_was_running:
+            suffix += " A câmara foi parada; inicia-a novamente para usar o novo índice."
+        if self.motor_connected:
+            suffix += " Desliga e volta a ligar os motores para aplicar porto/ganhos."
+        self._set_status("Predefinições repostas." + suffix)
 
     @Slot()
     def _calibrate_z_zero(self) -> None:
@@ -1017,6 +1180,7 @@ class MainWindow(QMainWindow):
             elbow_dir * self.encoder_positions[elbow_id],
         )
         self.config.set("z_kin_calibrated", True)
+        self.z_height_ref = None
         self._update_z_kinematics_label()
         self._refresh_buttons()
         action = "regravado" if was_calibrated else "calibrado"
@@ -1031,6 +1195,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Zero cinemático guardado", message)
 
     def _save_z_config(self, *_args) -> None:
+        if self._suspend_config_save:
+            return
         old_kinematic_mapping = (
             self.config.get("z_motor_a_id"),
             self.config.get("z_elbow_dir"),
@@ -1045,6 +1211,7 @@ class MainWindow(QMainWindow):
             ("z_reach_max_step_m", float(self.z_reach_step_spin.value()) / 1000.0),
             ("z_joint_max_step_deg", float(self.z_joint_step_spin.value())),
             ("z_pos_kp", int(self.z_pos_kp_spin.value())),
+            ("z_pos_kd", int(self.z_pos_kd_spin.value())),
             ("z_reach_kp_m", float(self.z_reach_kp_spin.value()) / 1000.0),
             ("z_soft_limit_deg", float(self.z_limit_spin.value())),
             ("z_enabled", self.z_follow_check.isChecked()),
@@ -1225,6 +1392,7 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def _on_connection(self, connected: bool) -> None:
         self.motor_connected = connected
+        self.z_height_ref = None
         self.connect_btn.setEnabled(True)
         self.connect_btn.setText("Desligar motores" if connected else "Ligar motores")
         self.bus_label.setText("Barramento ligado" if connected else "Motores desligados")
@@ -1343,11 +1511,24 @@ class MainWindow(QMainWindow):
             self.z_kinematics_label.setText("Cinemática Z: não calibrada / motores indisponíveis")
             return
         reach, height = kin.forward(*angles)
+        authority = kin.authority_mm_per_deg(*angles)
         self.z_kinematics_label.setText(
             f"Ângulos: ombro {math.degrees(angles[0]):+.1f}° | "
             f"cotovelo {math.degrees(angles[1]):+.1f}°; "
-            f"alcance Z {reach * 1000:.1f} mm, altura {height * 1000:.1f} mm"
+            f"alcance Z {reach * 1000:.1f} mm, altura {height * 1000:.1f} mm; "
+            f"autoridade {authority:.2f} mm/°"
         )
+
+    def _relative_limits_deg(self, dxl_id: int) -> tuple[float, float] | None:
+        """Full single-turn travel in degrees relative to the connection zero."""
+        enc = self.encoder_positions.get(dxl_id)
+        rel = self.positions.get(dxl_id)
+        if enc is None or rel is None:
+            return None
+        eps = 2 * math.pi / 4096
+        lo = rel + math.degrees(-math.pi + eps - enc)
+        hi = rel + math.degrees(math.pi - eps - enc)
+        return lo, hi
 
     def _jog(self, dxl_id: int, direction: int) -> None:
         if not self.motor_connected:
@@ -1362,20 +1543,26 @@ class MainWindow(QMainWindow):
         base = self.manual_targets.get(dxl_id)
         if base is None:
             base = self.positions[dxl_id]
-        soft_limit = self.config.get("soft_limit_deg")
         step = self.config.get("manual_step_deg")
-        target = max(-soft_limit, min(soft_limit, base + direction * step))
+        limits = self._relative_limits_deg(dxl_id)
+        if limits is None:
+            self._show_error(f"Sem leitura do encoder do ID {dxl_id}.")
+            return
+        lo, hi = limits
+        target = max(lo, min(hi, base + direction * step))
         if abs(target - base) < 1e-6:
-            self._set_status(f"ID {dxl_id}: limite atingido (±{soft_limit:.0f}°).")
+            self._set_status(
+                f"ID {dxl_id}: limite single-turn atingido ({lo:+.1f}° a {hi:+.1f}°)."
+            )
             return
         self.manual_targets[dxl_id] = target
+        if dxl_id in self._z_joint_ids():
+            self.z_height_ref = None
         self.move_requested.emit(dxl_id, target)
         self._set_status(f"ID {dxl_id}: alvo {target:+.1f}° relativo ao zero.")
         self._update_motor_labels()
 
     def _z_config_error(self, require_target: bool = False) -> str | None:
-        x_id = int(self.x_motor_combo.currentData())
-        y_id = int(self.y_motor_combo.currentData())
         motor_a = int(self.z_motor_a_combo.currentData())
         motor_b = int(self.z_motor_b_combo.currentData())
         dir_a = int(self.z_motor_a_dir_combo.currentData())
@@ -1383,9 +1570,7 @@ class MainWindow(QMainWindow):
 
         if motor_a == motor_b:
             return "Os dois motores configurados para Z têm de ser diferentes."
-        if x_id == y_id:
-            return "X e Y têm de usar motores diferentes."
-        if motor_a in (x_id, y_id) or motor_b in (x_id, y_id):
+        if motor_a in (X_MOTOR_ID, Y_MOTOR_ID) or motor_b in (X_MOTOR_ID, Y_MOTOR_ID):
             return "Os motores Z têm de ser distintos dos motores X e Y."
         if dir_a == 0 or dir_b == 0:
             return "Configure o sentido angular das duas juntas."
@@ -1400,7 +1585,11 @@ class MainWindow(QMainWindow):
         return None
 
     def _move_z_reach_delta(self, delta_z_m: float, during_follow: bool) -> bool:
-        """Command an IK solution for a small +Z reach change at constant height."""
+        """Command a differential-IK step for a small +Z reach change.
+
+        Solves J(theta) * dtheta = [delta_z, height_error] at the commanded pose,
+        then scales the step analytically to satisfy joint, soft and lag limits.
+        """
         error = self._z_config_error()
         if error:
             self.last_z_command_info = f"bloqueado: {error}"
@@ -1441,6 +1630,9 @@ class MainWindow(QMainWindow):
             base_elbow_deg,
         )
         current_reach, current_height = kin.forward(*commanded_angles)
+        if self.z_height_ref is None:
+            self.z_height_ref = current_height
+        height_error = self.z_height_ref - current_height
         if (
             delta_z_m > 0
             and current_reach >= kin.L1 + kin.L2 - 1e-5
@@ -1455,68 +1647,97 @@ class MainWindow(QMainWindow):
             self._update_z_control_label()
             return False
 
-        def candidate(fraction: float):
-            solution = kin.inverse_at_height(
-                current_reach + fraction * delta_z_m,
-                current_height,
-                commanded_angles,
+        step = kin.differential_step(
+            commanded_angles[0],
+            commanded_angles[1],
+            delta_z_m,
+            height_error,
+        )
+        if step is None:
+            self.last_z_command_info = (
+                "sem movimento: braço quase estendido (autoridade Z insuficiente)"
             )
-            if solution is None:
-                return None
-            theta1, theta2 = solution
-            shoulder_delta = kin.wrap_angle(theta1 - commanded_angles[0])
-            elbow_delta = kin.wrap_angle(theta2 - commanded_angles[1])
-            joint_step_limit = self.config.get("z_joint_max_step_deg")
-            if (
-                abs(math.degrees(shoulder_delta)) > joint_step_limit
-                or abs(math.degrees(elbow_delta)) > joint_step_limit
-            ):
-                return None
-            shoulder_target = base_shoulder_deg + shoulder_dir * math.degrees(shoulder_delta)
-            elbow_target = base_elbow_deg + elbow_dir * math.degrees(elbow_delta)
-            if abs(shoulder_target) > limit or abs(elbow_target) > limit:
-                return None
-            if (
-                abs(shoulder_target - current_shoulder_deg) > max_command_lag_deg
-                or abs(elbow_target - current_elbow_deg) > max_command_lag_deg
-            ):
-                return None
-            return shoulder_target, elbow_target
+            self._set_status(
+                "Z sem autoridade: dobra ligeiramente o braço para recuperar alcance."
+            )
+            self._update_z_control_label()
+            return False
+        dtheta1, dtheta2 = step
 
-        fraction = 1.0
-        proposed = candidate(fraction)
-        if proposed is None:
-            # Reduce the requested reach change until IK and both angular limits
-            # are satisfied. This keeps the soft joint limits authoritative.
-            low, high = 0.0, 1.0
-            for _ in range(28):
-                middle = (low + high) / 2
-                if candidate(middle) is None:
-                    high = middle
-                else:
-                    low = middle
-            fraction = low
-            proposed = candidate(fraction) if fraction > 1e-4 else None
-        if proposed is None:
-            shoulder_lag = base_shoulder_deg - current_shoulder_deg
-            elbow_lag = base_elbow_deg - current_elbow_deg
-            if (
-                abs(shoulder_lag) >= max_command_lag_deg - 1e-6
-                or abs(elbow_lag) >= max_command_lag_deg - 1e-6
+        joint_step_limit = self.config.get("z_joint_max_step_deg")
+        changes = {
+            shoulder_id: shoulder_dir * math.degrees(dtheta1),
+            elbow_id: elbow_dir * math.degrees(dtheta2),
+        }
+        bases = {shoulder_id: base_shoulder_deg, elbow_id: base_elbow_deg}
+        currents = {shoulder_id: current_shoulder_deg, elbow_id: current_elbow_deg}
+
+        alpha = 1.0
+        binding = None
+
+        # Joint step limit.
+        for sid, change in changes.items():
+            if abs(change) > 1e-12:
+                fraction = joint_step_limit / abs(change)
+                if fraction < alpha:
+                    alpha = fraction
+                    binding = "junta"
+
+        # Soft limit and single-turn seam margins.
+        for sid, change in changes.items():
+            lo, hi = -limit, limit
+            seam_limits = self._relative_limits_deg(sid)
+            if seam_limits is not None:
+                lo = max(lo, seam_limits[0])
+                hi = min(hi, seam_limits[1])
+            base = bases[sid]
+            if change > 0:
+                fraction = (hi - base) / change
+            elif change < 0:
+                fraction = (lo - base) / change
+            else:
+                fraction = 1.0
+            if fraction < alpha:
+                alpha = fraction
+                binding = "limite"
+
+        # Command/encoder lag limit.
+        for sid, change in changes.items():
+            lag = bases[sid] - currents[sid]
+            if change > 0:
+                fraction = (max_command_lag_deg - lag) / change
+            elif change < 0:
+                fraction = (max_command_lag_deg + lag) / (-change)
+            else:
+                fraction = 1.0
+            if fraction < alpha:
+                alpha = fraction
+                binding = "lag"
+
+        alpha = max(0.0, min(1.0, alpha))
+        if alpha <= 1e-4:
+            lags = {
+                sid: bases[sid] - currents[sid]
+                for sid in (shoulder_id, elbow_id)
+            }
+            if binding == "lag" or any(
+                abs(lag) >= max_command_lag_deg - 1e-6 for lag in lags.values()
             ):
                 self.last_z_command_info = (
                     "à espera dos encoders: atraso máximo de "
                     f"{max_command_lag_deg:.1f}° atingido "
-                    f"(ID{shoulder_id} {shoulder_lag:+.2f}° / "
-                    f"ID{elbow_id} {elbow_lag:+.2f}°)"
+                    f"(ID{shoulder_id} {lags[shoulder_id]:+.2f}° / "
+                    f"ID{elbow_id} {lags[elbow_id]:+.2f}°)"
                 )
                 self._set_status(
                     "Z aguarda resposta dos motores; não está a acumular mais objetivo."
                 )
             else:
+                authority = kin.authority_mm_per_deg(*commanded_angles)
                 self.last_z_command_info = (
                     f"sem movimento: limite angular/workspace "
-                    f"(pedido {delta_z_m * 1000:+.2f} mm)"
+                    f"(pedido {delta_z_m * 1000:+.2f} mm, "
+                    f"autoridade {authority:.2f} mm/°)"
                 )
                 self._set_status(
                     "Z sem movimento possível: limite angular ou alvo fora do alcance."
@@ -1524,7 +1745,8 @@ class MainWindow(QMainWindow):
             self._update_z_control_label()
             return False
 
-        shoulder_target, elbow_target = proposed
+        shoulder_target = base_shoulder_deg + alpha * changes[shoulder_id]
+        elbow_target = base_elbow_deg + alpha * changes[elbow_id]
         targets[shoulder_id] = shoulder_target
         targets[elbow_id] = elbow_target
         self.move_pair_requested.emit(
@@ -1533,16 +1755,24 @@ class MainWindow(QMainWindow):
             elbow_id,
             elbow_target,
         )
-        actual_delta_z_m = fraction * delta_z_m
-        if fraction < 0.999:
+        new_angles = (
+            kin.wrap_angle(commanded_angles[0] + alpha * dtheta1),
+            kin.wrap_angle(commanded_angles[1] + alpha * dtheta2),
+        )
+        new_reach, _ = kin.forward(*new_angles)
+        actual_delta_z_m = new_reach - current_reach
+        authority = kin.authority_mm_per_deg(*commanded_angles)
+        if alpha < 0.999:
+            suffix = f" (limitado por {binding})" if binding else ""
             self.last_z_command_info = (
-                f"pedido limitado a {actual_delta_z_m * 1000:+.2f} mm; "
+                f"pedido limitado a {actual_delta_z_m * 1000:+.2f} mm{suffix}; "
                 f"objetivos ID{shoulder_id} {shoulder_target:+.2f}° / "
                 f"ID{elbow_id} {elbow_target:+.2f}°; à espera do barramento"
             )
         else:
             self.last_z_command_info = (
-                f"pedido {actual_delta_z_m * 1000:+.2f} mm; "
+                f"pedido {actual_delta_z_m * 1000:+.2f} mm "
+                f"({authority:.2f} mm/°); "
                 f"objetivos ID{shoulder_id} {shoulder_target:+.2f}° / "
                 f"ID{elbow_id} {elbow_target:+.2f}°; à espera do barramento"
             )
@@ -1611,11 +1841,6 @@ class MainWindow(QMainWindow):
         if not self.motor_connected or not (self.camera_worker and self.camera_worker.isRunning()):
             self._show_error("Liga os motores e a câmara primeiro.")
             return
-        x_id = int(self.x_motor_combo.currentData())
-        y_id = int(self.y_motor_combo.currentData())
-        if x_id == y_id:
-            self._show_error("X e Y têm de ser motores diferentes.")
-            return
         if self.z_follow_check.isChecked():
             z_error = self._z_config_error(require_target=True)
             if z_error:
@@ -1641,8 +1866,12 @@ class MainWindow(QMainWindow):
             return
 
         self.follow_targets = {
-            x_id: self.manual_targets.get(x_id, self.positions.get(x_id, 0.0)),
-            y_id: self.manual_targets.get(y_id, self.positions.get(y_id, 0.0)),
+            X_MOTOR_ID: self.manual_targets.get(
+                X_MOTOR_ID, self.positions.get(X_MOTOR_ID, 0.0)
+            ),
+            Y_MOTOR_ID: self.manual_targets.get(
+                Y_MOTOR_ID, self.positions.get(Y_MOTOR_ID, 0.0)
+            ),
         }
         if self.z_follow_check.isChecked():
             z_id_a = int(self.z_motor_a_combo.currentData())
@@ -1656,6 +1885,7 @@ class MainWindow(QMainWindow):
                 self.positions[z_id_b],
             )
         self.follow_active = True
+        self.z_height_ref = None
         self.follow_timer.start()
         self.status_label.setText("Centragem ativa.")
         self._refresh_buttons()
@@ -1674,19 +1904,22 @@ class MainWindow(QMainWindow):
         max_step = float(self.follow_step_spin.value())
         kp = self.config.get("follow_kp_deg")
         deadband = self.config.get("follow_deadband")
-        soft_limit = self.config.get("soft_limit_deg")
-        x_id = int(self.x_motor_combo.currentData())
-        x_dir = int(self.x_dir_combo.currentData())
-        y_id = int(self.y_motor_combo.currentData())
-        y_dir = int(self.y_dir_combo.currentData())
 
-        for dxl_id, axis_error, direction in ((x_id, error_x, x_dir), (y_id, error_y, y_dir)):
+        for dxl_id, axis_error, direction in (
+            (X_MOTOR_ID, error_x, X_DIR),
+            (Y_MOTOR_ID, error_y, Y_DIR),
+        ):
             if abs(axis_error) <= deadband:
                 continue
             error_outside_deadband = axis_error - math.copysign(deadband, axis_error)
             delta = max(-max_step, min(max_step, direction * kp * error_outside_deadband))
-            target = self.follow_targets[dxl_id] + delta
-            target = max(-soft_limit, min(soft_limit, target))
+            previous = self.follow_targets[dxl_id]
+            target = previous + delta
+            limits = self._relative_limits_deg(dxl_id)
+            if limits is not None:
+                target = max(limits[0], min(limits[1], target))
+            if abs(target - previous) < 1e-6:
+                continue
             self.follow_targets[dxl_id] = target
             self.move_requested.emit(dxl_id, target)
 
@@ -1714,6 +1947,7 @@ class MainWindow(QMainWindow):
         self.follow_timer.stop()
         self.follow_active = False
         self.manual_targets.update(self.follow_targets)
+        self.z_height_ref = None
         self.status_label.setText("Centragem parada.")
         self._refresh_buttons()
 
@@ -1762,7 +1996,6 @@ class MainWindow(QMainWindow):
             self.motor_connected
             and camera_running
             and has_face
-            and int(self.x_motor_combo.currentData()) != int(self.y_motor_combo.currentData())
             and z_follow_valid
         )
         self.follow_btn.setEnabled(self.follow_active or can_follow)
@@ -1788,6 +2021,11 @@ class MainWindow(QMainWindow):
         for widget in z_config_widgets:
             widget.setEnabled(not self.follow_active)
         self.z_follow_check.setEnabled(not self.follow_active)
+
+        self.apply_gains_btn.setEnabled(
+            self.motor_connected and not self.follow_active
+        )
+        self.reset_btn.setEnabled(not self.follow_active)
 
     @Slot(str)
     def _set_status(self, message: str) -> None:

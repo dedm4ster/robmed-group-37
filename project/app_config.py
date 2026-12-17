@@ -20,7 +20,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 APP_NAME = "robotgui"
 
@@ -116,10 +116,6 @@ def _fields() -> tuple[Field, ...]:
         Field("port", _default_port(), _str),
         Field("baud", 1_000_000, lambda v, d: _choice(v, d, (57600, 115200, 1_000_000))),
         Field("camera_index", 0, lambda v, d: _int(v, d, 0, 9)),
-        Field("x_motor_id", 4, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
-        Field("x_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
-        Field("y_motor_id", 1, lambda v, d: _choice(v, d, (1, 2, 3, 4))),
-        Field("y_dir", 1, lambda v, d: _choice(v, d, (-1, 1))),
         Field("follow_step_deg", 0.25, lambda v, d: _float(v, d, 0.05, 2.0)),
         Field("follow_kp_deg", 3.0, lambda v, d: _float(v, d, 0.0, 30.0)),
         Field(
@@ -147,14 +143,14 @@ def _fields() -> tuple[Field, ...]:
         Field("z_update_period_ms", 500, lambda v, d: _int(v, d, 200, 3000)),
         Field("z_pos_kp", 640, lambda v, d: _int(v, d, 0, 2000)),
         # --- afinação (guardada, editável à mão no JSON) -----------------
-        Field("soft_limit_deg", 30.0, lambda v, d: _float(v, d, 1.0, 170.0)),
         Field("follow_period_ms", 100, lambda v, d: _int(v, d, 20, 2000)),
         Field("follow_deadband", 0.015, lambda v, d: _float(v, d, 0.0, 0.5)),
         Field("manual_step_deg", 2.0, lambda v, d: _float(v, d, 0.05, 30.0)),
         Field("target_x", 0.50, lambda v, d: _float(v, d, 0.0, 1.0)),
         Field("target_y", 0.42, lambda v, d: _float(v, d, 0.0, 1.0)),
-        Field("pos_kp", 180, lambda v, d: _int(v, d, 0, 2000)),
-        Field("pos_kd", 0, lambda v, d: _int(v, d, 0, 10000)),
+        Field("xy_pos_kp", 180, lambda v, d: _int(v, d, 0, 2000)),
+        Field("xy_pos_kd", 800, lambda v, d: _int(v, d, 0, 10000)),
+        Field("z_pos_kd", 0, lambda v, d: _int(v, d, 0, 10000)),
         Field("watchdog_ms", 1000, lambda v, d: _int(v, d, 0, 65535)),
         Field("pwm_limit_duty", 1.0, lambda v, d: _float(v, d, 0.0, 1.0)),
     )
@@ -184,6 +180,24 @@ class Config:
 
     def get(self, key: str) -> Any:
         return self._values[key]
+
+    def keys(self) -> tuple[str, ...]:
+        """Nomes de todas as definições conhecidas, por ordem do esquema."""
+        return tuple(self._fields)
+
+    def reset(self, keys: Iterable[str] | None = None) -> None:
+        """Repõe valores por omissão e grava uma única vez.
+
+        Sem ``keys`` repõe todas as definições. Com ``keys`` repõe apenas as
+        indicadas, o que permite preservar, por exemplo, a calibração do braço.
+        """
+        selected = self.keys() if keys is None else tuple(keys)
+        for key in selected:
+            if key not in self._fields:
+                raise KeyError(f"Configuração desconhecida: {key!r}")
+        for key in selected:
+            self._values[key] = self._fields[key].default
+        self.save()
 
     def __getitem__(self, key: str) -> Any:
         return self._values[key]
