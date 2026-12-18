@@ -1,8 +1,11 @@
 
 __pycache__/
-*.py[cod]
-.venv/
+*.py[cod] .venv/
 /project/.venv311/
 /project/face_landmarker.task
 /project/robot_config.json
 /project/robot_config.json.tmp
+
+/report/*.out
+/report/*.log
+/report/*.aux
